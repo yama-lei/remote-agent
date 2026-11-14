@@ -55,7 +55,7 @@ ra <machine> <dir> ["task"]     在该目录工作，可带第一条消息
 ra -                            最近的项目
 
 选项（在 machine 之前）：
-  -a, --agent <name>            claude | codex | pi | opencode | agy
+  -a, --agent <name>            claude | codex | pi | opencode
   -c, --continue                继续该项目上一次会话
   -r, --resume                  打开 agent 自带的会话选择器
   -n, --dry-run                 打印命令，不执行
@@ -87,14 +87,16 @@ ra -                            最近的项目
 
 每个 agent 一条记录，字段：二进制名、MCP 配置的写法、关闭本地文件/shell 工具的方式、`--continue` 和 `--resume` 对应的参数、trust 检查、读哪个指令文件。
 
-| | claude | codex | pi | opencode | agy |
-|---|---|---|---|---|---|
-| MCP 配置 | `--mcp-config ra-mcp.json` | `-c mcp_servers.remote…` | `.pi/mcp.json` | 项目内 `opencode.json` | 待调研 |
-| 关本地工具 | `--disallowedTools` | 关不掉，靠指令说明 | `--no-builtin-tools` | 待核实 | 待调研 |
-| continue | `--continue` | `resume --last` | `--continue` | 待核实 | 待调研 |
-| resume | `--resume` | `resume` | `--resume` | 待核实 | 待调研 |
+| | claude | codex | pi | opencode |
+|---|---|---|---|---|
+| MCP 配置 | `--mcp-config ra-mcp.json` | `-c mcp_servers.remote…` | `.pi/mcp.json` | 项目内 `opencode.json`（`mcp.servers.remote`，`codemode: false`） |
+| 关本地工具 | `--disallowedTools` | 关不掉，靠指令说明 | `--no-builtin-tools` | `permissions` 规则 deny `shell/read/edit/glob/grep` |
+| 远程工具权限 | 只读工具 `--allowedTools` | 只读工具 `approval_mode="approve"` | `--approve` | `remote_*` ask，只读工具 allow |
+| continue | `--continue` | `resume --last` | `--continue` | `--continue` |
+| resume | `--resume` | `resume` | `--resume` | 无（命令行打不开会话列表，`-r` 报错并提示用 `-c`） |
 
-- 「待核实 / 待调研」的格子在实现该 agent 时查官方文档确定，不凭记忆写。agy 如果查不到可靠的 MCP 配置方式，本期不做并告知。
+- opencode 的值按 v2.3.0 的官方文档和 `opencode mcp list` / `opencode debug agents` 核实过。
+- **agy 本期不做**：agy 1.5.9 的 MCP 只有用户级的 `~/.gemini/antigravity-cli/mcp_config.json`（`agy mcp add` 也只写这里），没有工作区级或命令行级的配置方式；写用户级配置会让 `remote` 服务器出现在所有项目里，而且一次只能指向一台机器。等 agy 支持工作区级 MCP 再加。
 - **初始化时写全部 agent 的配置**：`ra init` 和每次启动都为所有用文件配置的 agent 写好配置，不只写当前选中的那个。这样在影子目录里换 agent 不需要重新准备。
 - MCP server 名字保持 `remote`，工具名保持 `mcp__remote__*`。
 
@@ -182,7 +184,7 @@ Fork 自带的 `new-menu`，按当前 space 的情况多出几行：
 ## 8. 阶段
 
 1. **Core + CLI 对等**：workspace、`ra-core`（hc、project、sync、mcp，agent 先做 claude/codex/pi）、`ra` 命令行和 picker、hc 安装提示、新的影子目录和 marker、只同步 `SKILL.md`。移植测试并跑通，删除 Python。
-2. **Agent 和 Resume**：适配表补 opencode、agy；init 写全部 agent；`-r` 和 picker 的会话步骤；`ra init`、`ra sync`。
+2. **Agent 和 Resume**：适配表补 opencode（agy 本期不做，见 §4.2）；init 写全部 agent；`-r` 和 picker 的会话步骤；`ra init`、`ra sync`。
 3. **Mod**：`remote-agent` 改用 `ra`；`ra-new-menu`；`install.sh`、`install.ps1`。
 
 每个阶段一个分支，做完汇报，得到许可后再提交。

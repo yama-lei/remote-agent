@@ -1,0 +1,477 @@
+//! ra: run a coding agent on this computer with its hands on an hc machine.
+
+mod picker;
+
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::{exit, Command};
+use std::time::{Duration, Instant};
+
+use ra_core::agents::{self, Session};
+use ra_core::{hc, mcp, project, remote, sh_join, sh_quote, sync, VERSION};
+use serde_json::{json, Value};
+
+const HELP: &str = "\
+ra: run a coding agent on this computer with its hands on an hc machine.
+
+    ra                          pick a recent project, or a machine and a folder
+    ra <machine>                browse that machine's folders and pick one
+    ra <machine> <dir>          work in dir on that machine
+    ra <machine> <dir> \"task\"   same, with a first message
+    ra -                        the most recent project
+
+Options, before the machine:
+    -a, --agent <name>          claude | codex | pi | opencode
+                                (default: the project's last, else $RA_AGENT, else claude)
+    -c, --continue              continue the project's last conversation
+    -r, --resume                choose from the agent's list of this project's conversations
+    -n, --dry-run               print the command instead of running it
+    -- <args>                   everything after -- goes to the agent as written
+
+Commands:
+    ra ls [--json]              recent projects
+    ra rm <machine> [dir]       forget a recent project (or all of a machine's)
+    ra dirs <machine> [dir]     the folders inside dir, as JSON (used by pickers)
+    ra init <machine> <dir>     only make the project's local folder; prints its path
+    ra sync [<machine> <dir>]   copy the project's skills and instructions again
+                                (without arguments: the project of the current folder)
+    ra check [-a agent] <machine> <dir>
+                                would the agent start without asking to trust the folder? (exit 0/1)
+    ra doctor                   check hc, the agents, and each machine's tools
+    ra mcp --machine <m> --cwd <dir> --agent <a>
+                                the MCP server the agents talk to (stdio)
+
+The agent runs here, with this computer's login, network, skills and subagents.
+Its file and shell tools are replaced by mcp__remote__* tools that act on the
+machine. Claude Code, pi and opencode lose their local file and shell tools;
+Codex keeps its own, which cannot be turned off, and is told its tools act on
+this computer. Machines come from `hc machine ls`; add them with `hc machine add`.
+
+Each remote project gets a local folder under the data folder ($RA_HOME, default
+~/.local/share/ra), so history, memory and settings are kept per remote project.";
+
+const USAGE: &str = "usage: ra [-a agent] [-c | -r] [-n] [<machine> [<dir> [\"task\"]]] [-- agent args]";
+
+fn die(msg: impl AsRef<str>) -> ! {
+    eprintln!("ra: {}", msg.as_ref());
+    exit(1)
+}
+
+fn or_die<T>(r: Result<T, String>) -> T {
+    r.unwrap_or_else(|e| die(e))
+}
+
+fn terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+fn hc_path() -> Option<PathBuf> {
+    agents::which(&hc::bin())
+}
+
+/// Make sure hc is there; offer to install herdr-core when it is not.
+fn ensure_hc() {
+    if hc_path().is_some() {
+        return;
+    }
+    let install = hc::install_command();
+    if !terminal() {
+        die(format!("hc not found. Install herdr-core:\n    {install}"));
+    }
+    eprint!("ra: hc not found. Install herdr-core now? [Y/n] ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    if !matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes") {
+        die(format!("install it yourself with:\n    {install}"));
+    }
+    let status = if cfg!(windows) {
+        Command::new("powershell").args(["-c", "irm https://releases.herdr.dev/core/install.ps1 | iex"]).status()
+    } else {
+        Command::new("sh").args(["-c", install]).status()
+    };
+    if !status.map(|s| s.success()).unwrap_or(false) {
+        die(format!("the installer failed; run it yourself:\n    {install}"));
+    }
+    if hc_path().is_none() {
+        // A fresh install may not be on this shell's PATH yet.
+        let name = if cfg!(windows) { "hc.exe" } else { "hc" };
+        let found = [".local/bin", ".herdr/bin", ".cargo/bin"].iter()
+            .map(|d| project::user_home().join(d).join(name)).find(|p| p.is_file());
+        match found {
+            Some(path) => std::env::set_var("RA_HC", path),
+            None => die("herdr-core is installed, but `hc` is not on PATH yet; open a new terminal, or set RA_HC"),
+        }
+    }
+}
+
+// ------------------------------------------------------------------- commands
+
+fn cmd_ls(as_json: bool) {
+    let recent = project::load_recent();
+    if !as_json {
+        for r in &recent {
+            println!("{}\t{}\t{}\t{}", r.machine, r.cwd, r.agent, project::ago(r.at));
+        }
+        return;
+    }
+    let has_hc = hc_path().is_some();
+    let (machines, error) = match has_hc.then(hc::machines) {
+        Some(Ok(list)) => (list, None),
+        Some(Err(e)) => (vec![], Some(e)),
+        None => (vec![], None),
+    };
+    let recent: Vec<Value> = recent.iter().map(|r| {
+        let mut v = r.to_json();
+        v["shadow"] = json!(project::shadow_dir(&r.machine, &r.cwd));
+        v
+    }).collect();
+    println!("{}", json!({
+        "version": VERSION,
+        "recent": recent,
+        "machines": machines.iter()
+            .map(|m| json!({ "name": m.name, "state": m.state, "why": m.why })).collect::<Vec<_>>(),
+        "agents": agents::installed(),
+        "resumable": agents::ALL.iter().filter(|a| agents::can_resume(a)).collect::<Vec<_>>(),
+        "hc": has_hc,
+        "install": hc::install_command(),
+        "error": error,
+    }));
+}
+
+fn cmd_rm(args: &[String]) {
+    if args.is_empty() || args.len() > 2 {
+        die("usage: ra rm <machine> [dir]");
+    }
+    let (machine, cwd) = (&args[0], args.get(1));
+    let (gone, keep): (Vec<_>, Vec<_>) = project::load_recent().into_iter()
+        .partition(|r| r.machine == *machine && cwd.is_none_or(|c| *c == r.cwd));
+    if gone.is_empty() {
+        die("no such recent project; see `ra ls`");
+    }
+    or_die(project::write_recent(&keep).map_err(|e| e.to_string()));
+    for r in gone {
+        // Only files ra wrote live here; the agents keep their histories elsewhere.
+        let _ = std::fs::remove_dir_all(project::shadow_dir(&r.machine, &r.cwd));
+        println!("forgot {}:{}", r.machine, r.cwd);
+    }
+}
+
+/// The first line a program prints for `--version`, or nothing within 20 s.
+fn version_of(program: &str) -> String {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let program = program.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(Command::new(program).arg("--version").stdin(std::process::Stdio::null()).output());
+    });
+    let Ok(Ok(out)) = rx.recv_timeout(Duration::from_secs(20)) else { return String::new() };
+    let text = if out.stdout.is_empty() { out.stderr } else { out.stdout };
+    String::from_utf8_lossy(&text).trim().lines().next().unwrap_or("").to_string()
+}
+
+fn cmd_doctor() -> ! {
+    let mut bad = 0;
+    let mut say = |ok: Option<bool>, label: &str, detail: &str| {
+        let mark = match ok {
+            Some(true) => "\x1b[32m✓\x1b[0m",
+            Some(false) => {
+                bad += 1;
+                "\x1b[31m✗\x1b[0m"
+            }
+            None => "\x1b[33m·\x1b[0m",
+        };
+        let detail = if detail.is_empty() { String::new() } else { format!("  \x1b[2m{detail}\x1b[0m") };
+        println!(" {mark} {label}{detail}");
+    };
+    println!("This computer");
+    let ra = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    say(Some(true), "ra", &format!("{VERSION}  {ra}"));
+    match hc_path() {
+        Some(_) => say(Some(true), "hc", &version_of(&hc::bin())),
+        None => say(Some(false), "hc", &format!("not on PATH; install herdr-core: {}", hc::install_command())),
+    }
+    let found = agents::installed();
+    for a in agents::ALL {
+        if found.contains(&a) {
+            say(Some(true), a, &version_of(&agents::binary(a)));
+        } else {
+            say(None, a, "not installed");
+        }
+    }
+    if found.is_empty() {
+        say(Some(false), "no agent is installed", "");
+    }
+    if hc_path().is_none() {
+        exit(1);
+    }
+
+    let probe = "for t in rg git; do command -v $t >/dev/null 2>&1 && echo \"+$t\" || echo \"-$t\"; done";
+    println!("Machines");
+    let machines = match hc::machines() {
+        Ok(list) => list,
+        Err(e) => {
+            say(Some(false), "hc machine ls", &e);
+            exit(1);
+        }
+    };
+    if machines.is_empty() {
+        say(Some(false), "none", "add one with: hc machine add user@host");
+    }
+    let checks: Vec<Option<(Result<Value, String>, Duration)>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = machines.iter().map(|m| s.spawn(move || {
+            m.connected().then(|| {
+                let t = Instant::now();
+                (hc::exec_sh(&m.name, None, probe, 20, true), t.elapsed())
+            })
+        })).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or(None)).collect()
+    });
+    let short = |s: &str| s.chars().take(100).collect::<String>();
+    for (m, got) in machines.iter().zip(checks) {
+        match got {
+            None => say(None, &m.name, &short(&format!("{}: {}", m.state, m.why))),
+            Some((Err(e), _)) => say(Some(false), &m.name, &short(&e)),
+            Some((Ok(r), took)) => {
+                let out = hc::b64(&r, "stdout");
+                let missing = |tool: &str| out.lines().any(|l| l == format!("-{tool}"));
+                let mut notes = vec![format!("{} ms", took.as_millis())];
+                if missing("rg") {
+                    notes.push("no ripgrep: Grep and Glob fall back to grep and find (slower)".into());
+                }
+                if missing("git") {
+                    notes.push("no git: nothing to undo edits with".into());
+                }
+                say(if notes.len() > 1 { None } else { Some(true) }, &m.name, &notes.join("; "));
+            }
+        }
+    }
+    exit(if bad > 0 { 1 } else { 0 })
+}
+
+fn cmd_mcp(args: &[String]) {
+    let mut cfg = mcp::Config { machine: "local".into(), cwd: String::new(), agent: "claude".into() };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let (key, inline) = match a.split_once('=') {
+            Some((k, v)) => (k, Some(v.to_string())),
+            None => (a.as_str(), None),
+        };
+        let mut value = || inline.clone().or_else(|| it.next().cloned())
+            .unwrap_or_else(|| die("usage: ra mcp --machine <m> --cwd <dir> --agent <a>"));
+        match key {
+            "--machine" => cfg.machine = value(),
+            "--cwd" => cfg.cwd = value(),
+            "--agent" => cfg.agent = value(),
+            other => die(format!("ra mcp: unknown option {other}")),
+        }
+    }
+    mcp::serve(cfg);
+}
+
+/// The project whose local folder holds `dir`, from its marker.
+fn project_of(dir: &Path) -> Option<project::Marker> {
+    dir.ancestors().find_map(project::read_marker)
+}
+
+fn check_machine(machine: &str) {
+    let found = or_die(hc::machines());
+    match found.iter().find(|m| m.name == machine) {
+        None => {
+            let names: Vec<&str> = found.iter().map(|m| m.name.as_str()).collect();
+            die(format!("no machine {machine:?}; hc knows: {}",
+                        if names.is_empty() { "none".into() } else { names.join(", ") }))
+        }
+        Some(m) if !m.connected() => die(format!("{machine} is {}: {}", m.state, m.why)),
+        Some(_) => {}
+    }
+}
+
+/// Make the local folder, and say what could not be copied.
+fn prepare(machine: &str, cwd: &str, agent: &str) -> PathBuf {
+    let (shadow, warnings) = or_die(sync::prepare(machine, cwd, agent));
+    for w in warnings {
+        eprintln!("ra: {w}");
+    }
+    shadow
+}
+
+/// The agent a project was last started with.
+fn last_agent(machine: &str, cwd: &str) -> Option<String> {
+    project::load_recent().into_iter().find(|r| r.machine == machine && r.cwd == cwd).map(|r| r.agent)
+}
+
+fn default_agent() -> Option<String> {
+    std::env::var("RA_AGENT").ok().filter(|a| agents::known(a))
+}
+
+/// Replace this process with the agent (on Windows: run it and pass its exit code on).
+fn run_agent(cmd: &[String], dir: &Path) -> ! {
+    let program = agents::which(&cmd[0]).unwrap_or_else(|| PathBuf::from(&cmd[0]));
+    let mut command = Command::new(program);
+    command.args(&cmd[1..]).current_dir(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        die(format!("cannot run {}: {}", cmd[0], command.exec()));
+    }
+    #[cfg(not(unix))]
+    match command.status() {
+        Ok(status) => exit(status.code().unwrap_or(1)),
+        Err(e) => die(format!("cannot run {}: {e}", cmd[0])),
+    }
+}
+
+fn main() {
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("mcp") {
+        return cmd_mcp(&argv[1..]);
+    }
+    let extra = match argv.iter().position(|a| a == "--") {
+        Some(i) => {
+            let extra = argv.split_off(i + 1);
+            argv.pop();
+            extra
+        }
+        None => vec![],
+    };
+    let (mut agent, mut cont, mut resume, mut dry, mut as_json) = (None, false, false, false, false);
+    let mut args: Vec<String> = vec![];
+    let mut it = argv.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-h" | "--help" => return println!("{HELP}"),
+            "-V" | "--version" => return println!("ra {VERSION}"),
+            "-a" | "--agent" => agent = Some(it.next().unwrap_or_else(|| die(USAGE))),
+            "-c" | "--continue" => cont = true,
+            "-r" | "--resume" => resume = true,
+            "-n" | "--dry-run" => dry = true,
+            "--json" => as_json = true,
+            _ if a.starts_with("--agent=") => agent = Some(a["--agent=".len()..].to_string()),
+            _ if a.starts_with('-') && a != "-" => die(format!("unknown option {a}\n{USAGE}")),
+            _ => args.push(a),
+        }
+    }
+    if let Some(a) = &agent {
+        if !agents::known(a) {
+            die(format!("no agent {a:?}; choose from {}", agents::ALL.join(", ")));
+        }
+    }
+    if cont && resume {
+        die("-c and -r do not go together");
+    }
+    let flag_session = if resume { Some(Session::Resume) } else if cont { Some(Session::Continue) } else { None };
+
+    match args.first().map(String::as_str) {
+        Some("ls") => return cmd_ls(as_json),
+        Some("rm") => return cmd_rm(&args[1..]),
+        Some("doctor") => cmd_doctor(),
+        Some("dirs") => {
+            if args.len() < 2 || args.len() > 3 {
+                die("usage: ra dirs <machine> [dir]");
+            }
+            ensure_hc();
+            return println!("{}", remote::list_dirs(&args[1], args.get(2).map(String::as_str).unwrap_or("~")));
+        }
+        Some("check") => {
+            if args.len() != 3 {
+                die("usage: ra check [-a agent] <machine> <dir>");
+            }
+            ensure_hc();
+            let shadow = project::shadow_dir(&args[1], &or_die(remote::resolve_dir(&args[1], &args[2])));
+            println!("{}", shadow.display());
+            let agent = agent.or_else(default_agent).unwrap_or_else(|| "claude".into());
+            exit(if agents::trusted(&agent, &shadow) { 0 } else { 1 });
+        }
+        Some("init") => {
+            if args.len() != 3 {
+                die("usage: ra init [-a agent] <machine> <dir>");
+            }
+            ensure_hc();
+            check_machine(&args[1]);
+            let cwd = or_die(remote::resolve_dir(&args[1], &args[2]));
+            let agent = agent.or_else(|| last_agent(&args[1], &cwd)).or_else(default_agent)
+                .unwrap_or_else(|| "claude".into());
+            let shadow = prepare(&args[1], &cwd, &agent);
+            or_die(project::save_recent(&args[1], &cwd, &agent).map_err(|e| e.to_string()));
+            return println!("{}", shadow.display());
+        }
+        Some("sync") => {
+            ensure_hc();
+            let (machine, cwd, known) = match args.len() {
+                1 => {
+                    let here = std::env::current_dir().unwrap_or_default();
+                    let m = project_of(&here).unwrap_or_else(|| die(
+                        "this folder is not a remote project's local folder; give: ra sync <machine> <dir>"));
+                    (m.machine, m.cwd, Some(m.agent).filter(|a| !a.is_empty()))
+                }
+                3 => (args[1].clone(), or_die(remote::resolve_dir(&args[1], &args[2])), None),
+                _ => die("usage: ra sync [<machine> <dir>]"),
+            };
+            let agent = agent.or(known).or_else(|| last_agent(&machine, &cwd)).or_else(default_agent)
+                .unwrap_or_else(|| "claude".into());
+            let shadow = prepare(&machine, &cwd, &agent);
+            return println!("{}", shadow.display());
+        }
+        _ => {}
+    }
+
+    ensure_hc();
+    let default = default_agent();
+    let first = agent.clone().or_else(|| default.clone()).unwrap_or_else(|| "claude".into());
+    let fixed = agent.is_some(); // otherwise a recent project keeps its own agent
+    let no_terminal = "no terminal to choose in; give a machine and a folder: ra <machine> <dir>";
+    let pick = |machine: Option<&str>| -> picker::Picked {
+        match or_die(picker::pick(&first, fixed, machine, flag_session.is_none())) {
+            Some(picked) => picked,
+            None => exit(130),
+        }
+    };
+    let (machine, dir, task, picked) = match args.first().map(String::as_str) {
+        None => {
+            if !terminal() {
+                die(no_terminal);
+            }
+            let p = pick(None);
+            (p.machine.clone(), Some(p.cwd.clone()), None, Some(p))
+        }
+        Some("-") => {
+            let recent = project::load_recent();
+            let Some(r) = recent.first() else { die("no recent project") };
+            (r.machine.clone(), Some(r.cwd.clone()), args.get(1).cloned(), None)
+        }
+        Some(machine) => {
+            if args.len() > 3 {
+                die("too many arguments; quote the task, and put the agent's options after --");
+            }
+            (machine.to_string(), args.get(1).cloned(), args.get(2).cloned(), None)
+        }
+    };
+    check_machine(&machine);
+    // `ra <machine>`: browse, or home when there is no terminal to browse in.
+    let (machine, dir, picked) = match dir {
+        Some(dir) => (machine, dir, picked),
+        None if terminal() => {
+            let p = pick(Some(&machine));
+            (p.machine.clone(), p.cwd.clone(), Some(p))
+        }
+        None => (machine, "~".to_string(), None),
+    };
+    let cwd = or_die(remote::resolve_dir(&machine, &dir));
+    let agent = agent.or_else(|| picked.as_ref().map(|p| p.agent.clone()))
+        .or_else(|| last_agent(&machine, &cwd)).or(default).unwrap_or_else(|| "claude".into());
+    let session = flag_session.or(picked.and_then(|p| p.session)).unwrap_or(Session::New);
+    if agents::which(&agents::binary(&agent)).is_none() {
+        let found = agents::installed();
+        die(format!("`{}` is not installed; installed agents: {}", agents::binary(&agent),
+                    if found.is_empty() { "none".into() } else { found.join(", ") }));
+    }
+    let shadow = project::shadow_dir(&machine, &cwd);
+    let cmd = or_die(agents::command(&agent, &machine, &cwd, &shadow, task.as_deref(), &extra, session));
+    if dry {
+        return println!("cd {} && {}", sh_quote(&shadow.display().to_string()), sh_join(&cmd));
+    }
+    prepare(&machine, &cwd, &agent);
+    or_die(project::save_recent(&machine, &cwd, &agent).map_err(|e| e.to_string()));
+    eprintln!("ra: {agent} on {machine}:{cwd}");
+    run_agent(&cmd, &shadow)
+}

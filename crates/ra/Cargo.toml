@@ -1,0 +1,12 @@
+[package]
+name = "ra"
+description = "remote agent: run a coding agent here with its hands on an hc machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ra-core = { path = "../ra-core" }
+serde_json = "1"
+crossterm = "0.28"
+unicode-width = "0.2"

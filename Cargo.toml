@@ -1,0 +1,12 @@
+[workspace]
+members = ["crates/ra-core", "crates/ra"]
+resolver = "2"
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+strip = true
+lto = true
