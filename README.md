@@ -43,11 +43,18 @@ ra doctor
 
 The script builds `ra` with cargo and copies it to `~/.local/bin`
 (`RA_BIN_DIR` changes that), or downloads `ra-<os>-<arch>` from
-`RA_RELEASE_URL` when that is set. If `~/.config/herdr-app/mods` exists it
-copies both mods there and checks them. These are herdr-app mods; no `herdr`
-(terminal) plugin is installed.
+`RA_RELEASE_URL` when that is set. It then asks about each optional part it
+finds a home for:
 
-Upgrading from `rc`: the script moves the old `remote-claude` mod out of
+| Part | Asked when | Answer without a question |
+|---|---|---|
+| [pi extension](#in-pi) into `~/.pi/agent/extensions` | `pi` is installed | `RA_INSTALL_PI=yes` or `no` |
+| herdr-app mods, copied and checked | `~/.config/herdr-app/mods` exists | `RA_INSTALL_MODS=yes` or `no` |
+
+Without a terminal and without the variable, a part is skipped. These are
+herdr-app mods; no `herdr` (terminal) plugin is installed.
+
+Upgrading from `rc`: with the mods, the script moves the old `remote-claude` mod out of
 `mods/`, points its `keys.json` binding at `remote-agent` (a copy is kept as
 `keys.json.before-ra`), and `install.sh` removes a dead `rc` link to this
 checkout. Old projects in `~/.local/share/rc` are not migrated.
@@ -138,6 +145,27 @@ or make the + button use it: `herdr-app do mod.clone --name tabs --as ra-tabs`,
 change `mod: "new-menu"` to `mod: "ra-new-menu"` in
 `~/.config/herdr-app/mods/ra-tabs/main.js`, and name `ra-tabs` in place of
 `tabs` in your layout.
+
+## In pi
+
+With the extension installed, a running pi can start a session on a machine:
+
+```
+/remote                    pick a recent project, or a machine and a folder
+/remote a100               browse a100's folders
+/remote a100 ~/proj        go straight there
+```
+
+It is a new session (the current conversation stays where it was), or one of
+the project's earlier ones. Go back, or return later, with pi's `/resume`; press
+Tab there to see sessions of all folders. The sessions are the same ones
+`ra -a pi` uses.
+
+A remote session has a `⇄ REMOTE` bar above the editor, its own footer with the
+remote path and git branch, `⇄ <machine>:<folder>` as terminal title and session
+name, and `!command` runs on the machine. pi's local file and shell tools are
+off; **tools from your other extensions still run on this computer**. Details:
+[docs/pi-remote-spec.md](docs/pi-remote-spec.md).
 
 ## The MCP server (`ra mcp`)
 
@@ -255,6 +283,7 @@ Each remote project has a local folder,
 ```sh
 cargo test                                   # unit tests
 RA_TEST_MACHINES=a100,tencent cargo test     # also the launcher and the MCP tools, on real machines
+node --test pi/remote-agent/core.test.ts     # the pi extension's helpers
 ```
 
 The machine tests work in a fresh directory under `/tmp` on the first machine

@@ -1,11 +1,13 @@
 #!/bin/sh
-# Install `ra` and the herdr-app mods. Safe to run again.
+# Install `ra`, then ask about the pi extension and the herdr-app mods. Safe to run again.
 #
 #   ./install.sh                      build from this checkout (needs cargo)
 #   RA_RELEASE_URL=<url> ./install.sh download <url>/ra-<os>-<arch> instead
 #
 # RA_BIN_DIR: where `ra` goes (default ~/.local/bin).
 # HERDR_APP_HOME: herdr-app's folder (default ~/.config/herdr-app).
+# PI_CODING_AGENT_DIR: pi's folder (default ~/.pi/agent).
+# RA_INSTALL_PI, RA_INSTALL_MODS: yes or no, to answer without a question.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 bin=${RA_BIN_DIR:-$HOME/.local/bin}
@@ -42,8 +44,38 @@ if [ -L "$bin/rc" ] && [ ! -e "$bin/rc" ]; then
   case $(readlink "$bin/rc") in "$here/rc") rm "$bin/rc"; echo "removed the dead link $bin/rc" ;; esac
 fi
 
+# wanted <answer from the environment> <variable> <question>: yes, no, or ask on a terminal.
+wanted() {
+  case $1 in
+    [Yy] | [Yy][Ee][Ss] | 1) return 0 ;;
+    [Nn] | [Nn][Oo] | 0) return 1 ;;
+    ?*) echo "install.sh: $2 must be yes or no, not '$1'; skipped" >&2; return 1 ;;
+  esac
+  if [ ! -t 0 ]; then
+    echo "skipped: $3 (not a terminal; set $2=yes to install)"
+    return 1
+  fi
+  printf '%s [Y/n] ' "$3"
+  read -r reply || return 1
+  case $reply in '' | [Yy] | [Yy][Ee][Ss]) return 0 ;; *) return 1 ;; esac
+}
+
+pi_home=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
+if command -v pi >/dev/null 2>&1 || [ -d "$pi_home" ]; then
+  ext="$pi_home/extensions/remote-agent"
+  if wanted "$RA_INSTALL_PI" RA_INSTALL_PI "Install the pi extension (/remote) into $ext?"; then
+    mkdir -p "$ext"
+    for file in index.ts core.ts picker.ts; do cp "$here/pi/remote-agent/$file" "$ext/"; done
+    echo "pi extension -> $ext (restart pi, or /reload)"
+  fi
+else
+  echo "pi not found; skipped the pi extension"
+fi
+
 app=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
-if [ -d "$app/mods" ]; then
+if [ ! -d "$app/mods" ]; then
+  echo "herdr-app not found at $app; skipped the mods"
+elif wanted "$RA_INSTALL_MODS" RA_INSTALL_MODS "Install the herdr-app mods (remote-agent, ra-new-menu) into $app/mods?"; then
   for mod in remote-agent ra-new-menu; do
     mkdir -p "$app/mods/$mod"
     cp "$here/mod/$mod/main.js" "$here/mod/$mod/mod.json" "$app/mods/$mod/"
@@ -64,6 +96,4 @@ if [ -d "$app/mods" ]; then
     sed 's/mod\.open:remote-claude"/mod.open:remote-agent"/g' "$keys.before-ra" >"$keys"
     echo "keys.json: remote-claude -> remote-agent (was: $keys.before-ra)"
   fi
-else
-  echo "herdr-app not found at $app; skipped the mods"
 fi

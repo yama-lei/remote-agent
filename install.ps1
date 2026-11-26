@@ -1,10 +1,12 @@
-# Install `ra` and the herdr-app mods on Windows. Safe to run again.
+# Install `ra` on Windows, then ask about the pi extension and the herdr-app mods. Safe to run again.
 #
 #   .\install.ps1                              build from this checkout (needs cargo)
 #   $env:RA_RELEASE_URL = "<url>"; .\install.ps1   download <url>/ra-windows-x86_64.exe instead
 #
 # RA_BIN_DIR: where ra.exe goes (default %USERPROFILE%\.local\bin).
 # HERDR_APP_HOME: herdr-app's folder (default %USERPROFILE%\.config\herdr-app).
+# PI_CODING_AGENT_DIR: pi's folder (default %USERPROFILE%\.pi\agent).
+# RA_INSTALL_PI, RA_INSTALL_MODS: yes or no, to answer without a question.
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $bin = if ($env:RA_BIN_DIR) { $env:RA_BIN_DIR } else { Join-Path $env:USERPROFILE ".local\bin" }
@@ -34,8 +36,43 @@ if (-not (Get-Command hc -ErrorAction SilentlyContinue)) {
     Write-Host '  powershell -c "irm https://releases.herdr.dev/core/install.ps1 | iex"'
 }
 
+# The answer from the environment, or a question on a terminal.
+function Wanted($answer, $variable, $question) {
+    if ($answer) {
+        if ($answer -match '^(y|yes|1)$') { return $true }
+        if ($answer -notmatch '^(n|no|0)$') { Write-Warning "$variable must be yes or no, not '$answer'; skipped" }
+        return $false
+    }
+    $reply = $null
+    if (-not [Console]::IsInputRedirected) {
+        # -NonInteractive makes Read-Host throw.
+        try { $reply = Read-Host "$question [Y/n]" } catch { $reply = $null }
+    }
+    if ($null -eq $reply) {
+        Write-Host "skipped: $question (not a terminal; set `$env:$variable = 'yes' to install)"
+        return $false
+    }
+    return $reply -match '^(|y|yes)$'
+}
+
+$piHome = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $env:USERPROFILE ".pi\agent" }
+if ((Get-Command pi -ErrorAction SilentlyContinue) -or (Test-Path $piHome)) {
+    $ext = Join-Path $piHome "extensions\remote-agent"
+    if (Wanted $env:RA_INSTALL_PI "RA_INSTALL_PI" "Install the pi extension (/remote) into $ext?") {
+        New-Item -ItemType Directory -Force -Path $ext | Out-Null
+        foreach ($file in "index.ts", "core.ts", "picker.ts") {
+            Copy-Item -Force (Join-Path $here "pi\remote-agent\$file") $ext
+        }
+        Write-Host "pi extension -> $ext (restart pi, or /reload)"
+    }
+} else {
+    Write-Host "pi not found; skipped the pi extension"
+}
+
 $app = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $env:USERPROFILE ".config\herdr-app" }
-if (Test-Path (Join-Path $app "mods")) {
+if (-not (Test-Path (Join-Path $app "mods"))) {
+    Write-Host "herdr-app not found at $app; skipped the mods"
+} elseif (Wanted $env:RA_INSTALL_MODS "RA_INSTALL_MODS" "Install the herdr-app mods (remote-agent, ra-new-menu) into $app\mods?") {
     foreach ($mod in "remote-agent", "ra-new-menu") {
         $to = Join-Path $app "mods\$mod"
         New-Item -ItemType Directory -Force -Path $to | Out-Null
@@ -58,6 +95,4 @@ if (Test-Path (Join-Path $app "mods")) {
         [IO.File]::WriteAllText($keys, $text)
         Write-Host "keys.json: remote-claude -> remote-agent (was: $keys.before-ra)"
     }
-} else {
-    Write-Host "herdr-app not found at $app; skipped the mods"
 }
