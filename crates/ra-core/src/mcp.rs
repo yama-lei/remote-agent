@@ -19,11 +19,22 @@ const MAX_IMAGE: usize = 5_000_000; // base64 characters
 const HC_TIMEOUT: u64 = 660;
 
 /// What the server acts on when a call names no machine.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Config {
     pub machine: String,
     pub cwd: String,
     pub agent: String,
+    /// Set when the server is shared with other people (`ra serve`).
+    pub share: Option<Share>,
+}
+
+/// Limits for a server other people reach (`ra serve`).
+#[derive(Clone, Debug, Default)]
+pub struct Share {
+    /// Machines besides the shared one that calls may name.
+    pub also: Vec<String>,
+    /// Offer Worker, which starts an agent with the owner's login.
+    pub worker: bool,
 }
 
 /// A tool's answer: MCP content, and whether it counts as a failure.
@@ -150,7 +161,7 @@ impl Server {
     }
 
     /// Expand a leading ~ against the machine's home.
-    fn expand(&self, machine: &str, path: &str) -> Result<String, String> {
+    pub fn expand(&self, machine: &str, path: &str) -> Result<String, String> {
         if !(path == "~" || path.starts_with("~/")) {
             return Ok(path.to_string());
         }
@@ -562,9 +573,33 @@ impl Server {
         text(out)
     }
 
+    /// Why a shared server refuses this call, if it does.
+    fn refused(&self, name: &str, a: &Value) -> Option<String> {
+        let share = self.cfg.share.as_ref()?;
+        if name == "Worker" && !share.worker {
+            return Some("Worker is not available on this shared server".into());
+        }
+        let bad: Vec<String> = self.machines_of(a).into_iter()
+            .filter(|m| *m != self.cfg.machine && !share.also.contains(m)).collect();
+        (!bad.is_empty()).then(|| format!(
+            "machine {} is not shared; this server reaches {}", bad.join(", "),
+            std::iter::once(&self.cfg.machine).chain(&share.also).cloned().collect::<Vec<_>>().join(", ")))
+    }
+
+    /// The tools this server offers.
+    pub fn tools(&self) -> Value {
+        let mut list = tools();
+        if self.cfg.share.as_ref().is_some_and(|s| !s.worker) {
+            if let Value::Array(items) = &mut list {
+                items.retain(|t| t["name"] != "Worker");
+            }
+        }
+        list
+    }
+
     /// Run one tool; the MCP `tools/call` result.
     pub fn call(&self, name: &str, a: &Value) -> Value {
-        let answer = match name {
+        let answer = if let Some(why) = self.refused(name, a) { Err(why) } else { match name {
             "Bash" => self.bash(a),
             "BashOutput" => self.bash_output(a),
             "Read" => self.read(a),
@@ -574,13 +609,24 @@ impl Server {
             "Glob" => self.glob(a),
             "Worker" => self.worker(a),
             other => Err(format!("unknown tool {other}")),
-        };
+        } };
         let (content, failed) = answer
             .unwrap_or_else(|e| (vec![json!({ "type": "text", "text": format!("Error: {e}") })], true));
         json!({ "content": content, "isError": failed })
     }
 
     pub fn instructions(&self) -> String {
+        let place = format!("{}:{}", self.cfg.machine, if self.cfg.cwd.is_empty() { "~" } else { &self.cfg.cwd });
+        if let Some(share) = &self.cfg.share {
+            let mut s = format!("These tools act on {place}, a computer its owner shared with you \
+                                 through ra. File paths and commands are on that machine. Use \
+                                 Bash with run_in_background for anything slow and follow it with \
+                                 BashOutput.");
+            if !share.also.is_empty() {
+                s.push_str(&format!(" Pass machine to reach one of: {}.", share.also.join(", ")));
+            }
+            return s;
+        }
         format!("These tools act on {}:{}, a machine reached through hc, not on the user's \
                  computer. File paths and commands are on that machine. Pass machine only to \
                  reach a different one; machine \"local\" is the user's own computer.",
@@ -600,6 +646,7 @@ pub fn tools() -> Value {
         "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] });
     json!([
         { "name": "Bash",
+          "annotations": { "title": "Run a command", "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true },
           "description": "Run a shell command on the remote machine (login bash). Each call starts \
                           in the project directory; the working directory does not carry over, so \
                           chain with && or pass cwd. Runs up to `timeout` seconds (default 120, \
@@ -615,6 +662,7 @@ pub fn tools() -> Value {
               "cwd": { "type": "string", "description": "Directory on the machine" },
               "machine": machines } } },
         { "name": "BashOutput",
+          "annotations": { "title": "Follow a background command", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
           "description": "Follow a background terminal started by Bash or Worker: read its recent \
                           output and state. Optionally wait for it to finish first, send it a line \
                           of input, kill it, or remove it once finished. Use wait, never sleep.",
@@ -628,6 +676,7 @@ pub fn tools() -> Value {
               "remove": { "type": "boolean", "description": "Remove it if it has finished" },
               "machine": machine } } },
         { "name": "Read",
+          "annotations": { "title": "Read a file", "readOnlyHint": true, "openWorldHint": false },
           "description": "Read a file on the remote machine, with line numbers. Paths are absolute \
                           or relative to the project directory. Reads 2000 lines by default; use \
                           offset and limit for more. PNG, JPG, GIF and WebP files come back as \
@@ -638,6 +687,7 @@ pub fn tools() -> Value {
               "limit": { "type": "integer", "description": "Number of lines" },
               "machine": machine } } },
         { "name": "Write",
+          "annotations": { "title": "Write a file", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
           "description": "Create or overwrite a file on the remote machine, making missing folders. \
                           Prefer Edit for changes to an existing file.",
           "inputSchema": { "type": "object", "required": ["file_path", "content"], "properties": {
@@ -645,6 +695,7 @@ pub fn tools() -> Value {
               "content": { "type": "string" },
               "machine": machine } } },
         { "name": "Edit",
+          "annotations": { "title": "Edit a file", "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false },
           "description": "Replace exact text in a file on the remote machine. old_string must match \
                           the file exactly and occur once, unless replace_all is set. Nothing is \
                           changed when it fails.",
@@ -656,6 +707,7 @@ pub fn tools() -> Value {
               "replace_all": { "type": "boolean" },
               "machine": machine } } },
         { "name": "Grep",
+          "annotations": { "title": "Search file contents", "readOnlyHint": true, "openWorldHint": false },
           "description": "Search file contents on the remote machine with a regular expression \
                           (ripgrep; grep -E where ripgrep is missing). output_mode: \
                           files_with_matches (default), content, or count.",
@@ -671,6 +723,7 @@ pub fn tools() -> Value {
               "head_limit": { "type": "integer", "description": "Max lines, default 200" },
               "machine": machine } } },
         { "name": "Glob",
+          "annotations": { "title": "Find files", "readOnlyHint": true, "openWorldHint": false },
           "description": "Find files by glob pattern on the remote machine, newest first, e.g. \
                           **/*.py or src/**/*.ts.",
           "inputSchema": { "type": "object", "required": ["pattern"], "properties": {
@@ -678,6 +731,7 @@ pub fn tools() -> Value {
               "path": { "type": "string", "description": "Directory, default the project" },
               "machine": machine } } },
         { "name": "Worker",
+          "annotations": { "title": "Start a worker agent", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true },
           "description": "Start another agent session (the same kind as this one) that works on a \
                           machine, for a task that can run in parallel with yours (for example the \
                           same change on another server). It runs on the user's computer with \
@@ -693,6 +747,38 @@ pub fn tools() -> Value {
 
 // ------------------------------------------------------------------- protocol
 
+/// Answer one JSON-RPC message; None for notifications and responses.
+/// `tools/call` runs here too, so callers that must not block run it on a thread.
+pub fn handle(server: &Server, msg: &Value) -> Option<Value> {
+    let id = msg.get("id").cloned().filter(|id| !id.is_null())?;
+    let method = msg.get("method").and_then(Value::as_str)?;
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let result = match method {
+        "initialize" => {
+            let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2024-11-05");
+            json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "ra", "version": crate::VERSION },
+                "instructions": server.instructions() })
+        }
+        "tools/list" => json!({ "tools": server.tools() }),
+        "ping" => json!({}),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+            // A bug here must not take the session's tools down.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.call(name, &args)))
+                .unwrap_or_else(|_| json!({
+                    "content": [{ "type": "text", "text": "ra mcp internal error" }],
+                    "isError": true }))
+        }
+        other => return Some(json!({ "jsonrpc": "2.0", "id": id,
+            "error": { "code": -32601, "message": format!("method not found: {other}") } })),
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
 /// Serve MCP on stdin/stdout until stdin closes. Tool calls run side by side.
 pub fn serve(cfg: Config) {
     let server = Arc::new(Server::new(cfg));
@@ -706,40 +792,16 @@ pub fn serve(cfg: Config) {
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { continue };
-        let id = msg.get("id").cloned().unwrap_or(Value::Null);
-        let reply = |result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-        match msg.get("method").and_then(Value::as_str) {
-            Some("initialize") => {
-                let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2024-11-05");
-                send(&out, reply(json!({
-                    "protocolVersion": version,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "ra", "version": crate::VERSION },
-                    "instructions": server.instructions() })));
-            }
-            Some("tools/list") => send(&out, reply(json!({ "tools": tools() }))),
-            Some("ping") => send(&out, reply(json!({}))),
-            Some("tools/call") => {
-                let (server, out) = (server.clone(), out.clone());
-                calls.push(std::thread::spawn(move || {
-                    let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                    let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-                    // A bug here must not take the session's tools down.
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.call(&name, &args)))
-                        .unwrap_or_else(|_| json!({
-                            "content": [{ "type": "text", "text": "ra mcp internal error" }],
-                            "isError": true }));
-                    let mut out = out.lock().unwrap();
-                    let _ = writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": id, "result": result }));
-                    let _ = out.flush();
-                }));
-                calls.retain(|c| !c.is_finished());
-            }
-            Some(method) if !id.is_null() => send(&out, json!({
-                "jsonrpc": "2.0", "id": id,
-                "error": { "code": -32601, "message": format!("method not found: {method}") } })),
-            _ => {}
+        if msg.get("method").and_then(Value::as_str) == Some("tools/call") {
+            let (server, out) = (server.clone(), out.clone());
+            calls.push(std::thread::spawn(move || {
+                if let Some(reply) = handle(&server, &msg) {
+                    send(&out, reply);
+                }
+            }));
+            calls.retain(|c| !c.is_finished());
+        } else if let Some(reply) = handle(&server, &msg) {
+            send(&out, reply);
         }
     }
     for call in calls {
@@ -777,7 +839,7 @@ mod tests {
         assert_eq!(int(&a, "n"), None);
         assert_eq!(arg(&a, "s"), None);
         assert!(flag(&a, "b") && !flag(&a, "missing"));
-        let s = Server::new(Config { machine: "m".into(), cwd: "/p".into(), agent: "claude".into() });
+        let s = Server::new(Config { machine: "m".into(), cwd: "/p".into(), agent: "claude".into(), share: None });
         assert_eq!(s.machines_of(&a), ["a", "b"]);
         assert_eq!(s.machines_of(&json!({})), ["m"]);
         assert_eq!(s.at("m", None), ["--on", "m", "--cwd", "/p"]);

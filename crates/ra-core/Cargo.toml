@@ -11,3 +11,6 @@ base64 = "0.22"
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
 similar = "2"
+tiny_http = "0.12"
+getrandom = "0.2"
+sha2 = "0.10"

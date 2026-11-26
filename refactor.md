@@ -70,6 +70,7 @@ ra -                            最近的项目
   ra check [-a agent] <machine> <dir>   agent 是否会停在 trust 询问上（退出码 0/1）
   ra doctor                     检查 hc、agent、各机器的 rg/git
   ra mcp --machine <m> --cwd <dir> --agent <a>   MCP server（stdio）
+  ra serve [<machine> [<dir>]]  把机器作为远程 MCP connector 分享出去（见 docs/serve-spec.md）
 ```
 
 环境变量：`RA_HOME`（数据目录）、`RA_HC`（hc 二进制）、`RA_AGENT`（新项目的默认 agent）、`RA_<AGENT>`（某个 agent 的二进制）。

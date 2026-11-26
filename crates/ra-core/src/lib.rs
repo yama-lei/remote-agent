@@ -8,6 +8,7 @@ pub mod hc;
 pub mod mcp;
 pub mod project;
 pub mod remote;
+pub mod serve;
 pub mod sync;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

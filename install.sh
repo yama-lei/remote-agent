@@ -37,6 +37,11 @@ if ! command -v hc >/dev/null 2>&1; then
   echo "  curl -fsSL https://releases.herdr.dev/core/install.sh | sh"
 fi
 
+# The old `rc` command was a link into this checkout; the script it named is gone.
+if [ -L "$bin/rc" ] && [ ! -e "$bin/rc" ]; then
+  case $(readlink "$bin/rc") in "$here/rc") rm "$bin/rc"; echo "removed the dead link $bin/rc" ;; esac
+fi
+
 app=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
 if [ -d "$app/mods" ]; then
   for mod in remote-agent ra-new-menu; do
@@ -45,8 +50,19 @@ if [ -d "$app/mods" ]; then
     echo "mod -> $app/mods/$mod"
     if command -v herdr-app >/dev/null 2>&1; then herdr-app check "$app/mods/$mod"; fi
   done
-  if [ -d "$app/mods/remote-claude" ]; then
-    echo "note: the old mod $app/mods/remote-claude is still there; remove it and point its key at remote-agent"
+  # The old `rc` version: its mod is `remote-claude`. Moved out of mods/, not deleted.
+  old="$app/mods/remote-claude"
+  if [ -d "$old" ]; then
+    aside="$app/remote-claude.old-$(date +%s)"
+    mv "$old" "$aside"
+    echo "old mod remote-claude -> $aside"
+  fi
+  keys="$app/keys.json"
+  if [ -f "$keys" ] && grep -q 'mod\.open:remote-claude"' "$keys"; then
+    cp "$keys" "$keys.before-ra"
+    # Written back through the same file, so a symlinked keys.json stays one.
+    sed 's/mod\.open:remote-claude"/mod.open:remote-agent"/g' "$keys.before-ra" >"$keys"
+    echo "keys.json: remote-claude -> remote-agent (was: $keys.before-ra)"
   fi
 else
   echo "herdr-app not found at $app; skipped the mods"

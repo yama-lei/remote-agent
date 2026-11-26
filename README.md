@@ -1,5 +1,13 @@
 # remote agent (`ra`)
 
+Remote Agent (ra) 是一个依赖herdr-core构建的工具，用于方便地赋予任何Agent更方便的远程编程能力。
+- 所有的认证和网络都是依赖本机： 不需要在对应服务器上安装Coding Agent、不需要在对应服务器登录、不需要在对应服务器配置纯净的网络环境
+- 减少封号风险： 只需要在本地登录一次Claude，不需要反代、不需要多机登录，网络环境统一、干净。
+- 技术实现： 将本机封装为mcp，启动agent连接远程服务器的项目（disable local的部分工具 + 通过mcp加上一些远程的工具）
+- 简单易用、依赖少 
+![ra-cli-preview](image.png)
+
+<!-- TODO： 加上中文注释 -->
 Run your coding agent (Claude Code, Codex, pi or opencode) on your computer,
 with your login and network, while its hands work on a remote machine managed
 by [hc](https://herdr.dev) (herdr-core). The remote machine only needs `hc`.
@@ -36,7 +44,15 @@ ra doctor
 The script builds `ra` with cargo and copies it to `~/.local/bin`
 (`RA_BIN_DIR` changes that), or downloads `ra-<os>-<arch>` from
 `RA_RELEASE_URL` when that is set. If `~/.config/herdr-app/mods` exists it
-copies both mods there and checks them. `ra doctor` checks `hc`, the installed
+copies both mods there and checks them. These are herdr-app mods; no `herdr`
+(terminal) plugin is installed.
+
+Upgrading from `rc`: the script moves the old `remote-claude` mod out of
+`mods/`, points its `keys.json` binding at `remote-agent` (a copy is kept as
+`keys.json.before-ra`), and `install.sh` removes a dead `rc` link to this
+checkout. Old projects in `~/.local/share/rc` are not migrated.
+
+`ra doctor` checks `hc`, the installed
 agents, and what each machine has (`rg`, `git`).
 
 ## Quick start
@@ -68,6 +84,7 @@ ra doctor                   # check hc, agents, machines
 ra dirs <machine> [dir]     # folders inside dir, as JSON (used by pickers)
 ra check [-a agent] <machine> <dir>   # would the agent start without asking to trust the folder?
 ra mcp --machine <m> --cwd <dir> --agent <a>   # the MCP server (stdio)
+ra serve [<machine> [<dir>]]  # share a machine as a remote connector (see below)
 ```
 
 ## The picker
@@ -137,6 +154,39 @@ Tools: `Bash`, `BashOutput`, `Read`, `Write`, `Edit`, `Grep`, `Glob`,
 machine, a list, or a comma-separated string to run on several machines at
 once; `machine: "local"` reaches your own computer from any tool.
 
+## Sharing a machine as a connector (`ra serve`)
+
+`ra serve` puts the same tools on the internet as a remote MCP server, so
+someone else can add it as a connector in Claude (claude.ai, Desktop, Claude
+Code), ChatGPT (developer mode) or Gemini (Connected apps) and work on this
+computer, or on another hc machine, from there.
+
+```sh
+ra serve                         # this computer, home folder, anonymous Cloudflare tunnel
+ra serve local ~/proj            # a folder
+ra serve a100 ~/proj             # an hc machine instead of this computer
+ra serve local ~/proj --tunnel mytunnel --hostname mcp.example.com   # named tunnel
+ra serve --tunnel none --port 8765                                   # your own proxy
+```
+
+It prints the connector URL (`https://…/mcp`) and a passcode. The person adds
+the URL as a custom connector; the connector registers itself (OAuth dynamic
+client registration) and opens a sign-in page that asks for the passcode.
+Tokens last an hour and refresh for 30 days; `--reset` signs everyone out.
+
+| | |
+|---|---|
+| Transport | Streamable HTTP at `/mcp`; tool calls answer as SSE with a keepalive, so long commands outlive Cloudflare's 100 s limit |
+| Sign-in | built-in OAuth 2.1: RFC 9728/8414 discovery, DCR, PKCE S256, rotating refresh tokens, stored hashed in `$RA_HOME/serve/oauth.json` |
+| Passcode | random each start, or `RA_SERVE_PASSCODE`; 10 wrong tries lock sign-in until restart |
+| Machines | only the shared one; `--allow-machine <m>` adds more |
+| Worker | hidden: it would start an agent with your login. `--worker` offers it |
+| Tunnel | `quick` (default, needs `cloudflared`, new URL each start), `<name>` with `--hostname` (route its DNS first: `cloudflared tunnel route dns <name> <host>`), or `none` |
+| `--no-auth` | no sign-in at all; only behind something that authenticates, such as Cloudflare Access on a named tunnel |
+
+Whoever signs in can run any command as you on the shared machine. Share the
+passcode only with people you would give a shell to, and stop `ra serve` when done.
+
 ## Agents
 
 | | Claude Code | Codex | pi | opencode |
@@ -188,6 +238,8 @@ Each remote project has a local folder,
 | `RA_AGENT` | `claude` | agent for new projects |
 | `RA_HOME` | `~/.local/share/ra` | where projects and the recent list are kept |
 | `RA_HC` | `hc` | the `hc` binary |
+| `RA_CLOUDFLARED` | `cloudflared` | the `cloudflared` binary (`ra serve`) |
+| `RA_SERVE_PASSCODE` | random | a fixed passcode for `ra serve` |
 | `RA_CLAUDE`, `RA_CODEX`, `RA_PI`, `RA_OPENCODE` | the agent's name | the program to run for that agent |
 
 ## Limits

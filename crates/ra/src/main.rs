@@ -40,6 +40,11 @@ Commands:
     ra doctor                   check hc, the agents, and each machine's tools
     ra mcp --machine <m> --cwd <dir> --agent <a>
                                 the MCP server the agents talk to (stdio)
+    ra serve [<machine> [<dir>]] share a machine (default: this computer) as a remote
+                                MCP connector for Claude, ChatGPT or Gemini, through a
+                                Cloudflare tunnel, with OAuth sign-in by passcode
+                                (--tunnel quick|none|<name> --hostname <host>, --port,
+                                --no-auth, --allow-machine <m>, --worker, --reset)
 
 The agent runs here, with this computer's login, network, skills and subagents.
 Its file and shell tools are replaced by mcp__remote__* tools that act on the
@@ -249,7 +254,7 @@ fn cmd_doctor() -> ! {
 }
 
 fn cmd_mcp(args: &[String]) {
-    let mut cfg = mcp::Config { machine: "local".into(), cwd: String::new(), agent: "claude".into() };
+    let mut cfg = mcp::Config { machine: "local".into(), agent: "claude".into(), ..Default::default() };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let (key, inline) = match a.split_once('=') {
@@ -266,6 +271,64 @@ fn cmd_mcp(args: &[String]) {
         }
     }
     mcp::serve(cfg);
+}
+
+const SERVE_USAGE: &str = "usage: ra serve [<machine> [<dir>]] [--tunnel quick|none|<name>] [--hostname <host>] \
+[--port <n>] [--no-auth] [--allow-machine <m>]... [--worker [-a agent]] [--reset]";
+
+fn cmd_serve(args: &[String]) {
+    use ra_core::serve::{self, Tunnel};
+    let (mut tunnel, mut hostname, mut port, mut auth, mut reset) = ("quick".to_string(), None, 8765u16, true, false);
+    let mut share = mcp::Share::default();
+    let mut agent = "claude".to_string();
+    let mut words = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let (key, inline) = match a.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        let mut value = || inline.clone().or_else(|| it.next().cloned()).unwrap_or_else(|| die(SERVE_USAGE));
+        match key {
+            "-h" | "--help" => return println!("{SERVE_USAGE}"),
+            "--tunnel" => tunnel = value(),
+            "--hostname" => hostname = Some(value()),
+            "--port" => port = value().parse().unwrap_or_else(|_| die("--port takes a number")),
+            "--no-auth" => auth = false,
+            "--allow-machine" => share.also.push(value()),
+            "--worker" => share.worker = true,
+            "-a" | "--agent" => agent = value(),
+            "--reset" => reset = true,
+            o if o.starts_with('-') => die(format!("ra serve: unknown option {o}\n{SERVE_USAGE}")),
+            _ => words.push(a.clone()),
+        }
+    }
+    if words.len() > 2 {
+        die(SERVE_USAGE);
+    }
+    let machine = words.first().cloned().unwrap_or_else(|| "local".into());
+    let cwd = match words.get(1) {
+        Some(dir) => or_die(remote::resolve_dir(&machine, dir)),
+        None => String::new(),
+    };
+    let tunnel = match tunnel.as_str() {
+        "quick" => Tunnel::Quick,
+        "none" => Tunnel::None,
+        name => Tunnel::Named {
+            name: name.to_string(),
+            hostname: hostname.unwrap_or_else(|| die(format!(
+                "a named tunnel needs --hostname, the name its DNS points at \
+                 (cloudflared tunnel route dns {name} <hostname>)"))),
+        },
+    };
+    if !auth {
+        eprintln!("ra serve: --no-auth: anyone who has the URL can run commands on {machine}. \
+                   Put Cloudflare Access (or similar) in front of it.");
+    }
+    let passcode = std::env::var("RA_SERVE_PASSCODE").ok().filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(serve::new_passcode);
+    let cfg = mcp::Config { machine, cwd, agent, share: Some(share) };
+    or_die(serve::run(serve::Options { cfg, port, tunnel, auth, passcode, reset }));
 }
 
 /// The project whose local folder holds `dir`, from its marker.
@@ -325,6 +388,9 @@ fn main() {
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(String::as_str) == Some("mcp") {
         return cmd_mcp(&argv[1..]);
+    }
+    if argv.first().map(String::as_str) == Some("serve") {
+        return cmd_serve(&argv[1..]);
     }
     let extra = match argv.iter().position(|a| a == "--") {
         Some(i) => {

@@ -43,6 +43,21 @@ if (Test-Path (Join-Path $app "mods")) {
         Write-Host "mod -> $to"
         if (Get-Command herdr-app -ErrorAction SilentlyContinue) { herdr-app check $to }
     }
+    # The old `rc` version: its mod is `remote-claude`. Moved out of mods\, not deleted.
+    $old = Join-Path $app "mods\remote-claude"
+    if (Test-Path $old) {
+        $aside = Join-Path $app "remote-claude.old-$([DateTimeOffset]::Now.ToUnixTimeSeconds())"
+        Move-Item $old $aside
+        Write-Host "old mod remote-claude -> $aside"
+    }
+    $keys = Join-Path $app "keys.json"
+    if ((Test-Path $keys) -and (Select-String -Quiet -SimpleMatch 'mod.open:remote-claude"' $keys)) {
+        Copy-Item -Force $keys "$keys.before-ra"
+        # .NET reads and writes UTF-8 without a BOM; Windows PowerShell's cmdlets don't.
+        $text = [IO.File]::ReadAllText($keys).Replace('mod.open:remote-claude"', 'mod.open:remote-agent"')
+        [IO.File]::WriteAllText($keys, $text)
+        Write-Host "keys.json: remote-claude -> remote-agent (was: $keys.before-ra)"
+    }
 } else {
     Write-Host "herdr-app not found at $app; skipped the mods"
 }
