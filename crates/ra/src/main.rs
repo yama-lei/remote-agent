@@ -21,7 +21,7 @@ ra: run a coding agent on this computer with its hands on an hc machine.
     ra -                        the most recent project
 
 Options, before the machine:
-    -a, --agent <name>          claude | codex | pi | opencode
+    -a, --agent <name>          claude | codex | pi | opencode | agy
                                 (default: the project's last, else $RA_AGENT, else claude)
     -c, --continue              continue the project's last conversation
     -r, --resume                choose from the agent's list of this project's conversations
@@ -48,7 +48,7 @@ Commands:
 
 The agent runs here, with this computer's login, network, skills and subagents.
 Its file and shell tools are replaced by mcp__remote__* tools that act on the
-machine. Claude Code, pi and opencode lose their local file and shell tools;
+machine. Claude Code, pi, opencode and agy lose their local file and shell tools;
 Codex keeps its own, which cannot be turned off, and is told its tools act on
 this computer. Machines come from `hc machine ls`; add them with `hc machine add`.
 

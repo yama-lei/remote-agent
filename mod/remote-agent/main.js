@@ -1,4 +1,4 @@
-// Remote project: run Claude Code, Codex, pi or opencode on this computer with
+// Remote project: run Claude Code, Codex, pi, opencode or agy on this computer with
 // its hands on an hc machine, through `ra`. First a list of recent remote projects
 // and machines; choosing a machine opens its folders to walk through, and choosing
 // a recent project asks whether to start a new session or go on with an old one.

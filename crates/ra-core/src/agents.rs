@@ -8,6 +8,7 @@
 //! | codex    | `-c mcp_servers.remote…`    | stay on              | `resume --last` | `resume`   |
 //! | pi       | `.pi/mcp.json`              | `--no-builtin-tools` | `--continue`    | `--resume` |
 //! | opencode | `opencode.json`             | denied by permission | `--continue`    | none       |
+//! | agy      | `.agents/mcp_config.json`   | `--settings` deny    | `--continue`    | none       |
 
 use std::path::{Path, PathBuf};
 
@@ -15,10 +16,12 @@ use serde_json::{json, Value};
 
 use crate::project::{user_home, write_file};
 
-pub const ALL: [&str; 4] = ["claude", "codex", "pi", "opencode"];
+pub const ALL: [&str; 5] = ["claude", "codex", "pi", "opencode", "agy"];
 /// Remote tools that only read need no prompt.
 pub const READ_ONLY: [&str; 4] = ["Read", "Grep", "Glob", "BashOutput"];
+const ALL_TOOLS: [&str; 8] = ["Bash", "BashOutput", "Read", "Write", "Edit", "Grep", "Glob", "Worker"];
 const CLAUDE_LOCAL_TOOLS: &str = "Bash,Read,Edit,Write,Glob,Grep,NotebookEdit";
+const AGY_MCP_TIMEOUT: u64 = 660;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Session {
@@ -105,6 +108,23 @@ pub fn write_configs(shadow: &Path, machine: &str, cwd: &str) -> std::io::Result
             "type": "local", "command": server_command(machine, cwd, "opencode"),
             "codemode": false } } },  // plain tools, so the rules below apply to each call
         "permissions": rules,
+    })))?;
+    // agy: workspace MCP config with eager tools (so denied local read_file does not
+    // block reading lazy tool schemas) and session-only settings for trust and permissions.
+    let mut agy = spec("agy");
+    agy["timeoutSeconds"] = json!(AGY_MCP_TIMEOUT);
+    let agy_tools: serde_json::Map<String, Value> = ALL_TOOLS.iter()
+        .map(|t| ((*t).to_string(), json!({ "eager": true }))).collect();
+    agy["tools"] = Value::Object(agy_tools);
+    write_file(&shadow.join(".agents").join("mcp_config.json"),
+               &pretty(&json!({ "mcpServers": { "remote": agy } })))?;
+    let agy_allow: Vec<String> = READ_ONLY.iter().map(|t| format!("mcp(remote/{t})")).collect();
+    write_file(&shadow.join(".agents").join("ra-settings.json"), &pretty(&json!({
+        "trustedWorkspaces": [shadow.display().to_string()],
+        "permissions": {
+            "deny": ["command(*)", "read_file(*)", "write_file(*)"],
+            "allow": agy_allow,
+        },
     })))
 }
 
@@ -192,6 +212,16 @@ pub fn command(agent: &str, machine: &str, cwd: &str, shadow: &Path, task: Optio
                 cmd.extend(["--prompt".to_string(), t]);
             }
         }
+        "agy" => {
+            cmd.extend(crate::sv!["--settings", shadow.join(".agents").join("ra-settings.json").display()]);
+            if session == Session::Continue {
+                cmd.push("--continue".into());
+            }
+            cmd.extend(extra);
+            if let Some(t) = task.into_iter().next() {
+                cmd.extend(["-i".to_string(), t]);
+            }
+        }
         other => return Err(format!("no agent {other:?}; choose from {}", ALL.join(", "))),
     }
     Ok(cmd)
@@ -207,7 +237,8 @@ pub fn trusted(agent: &str, shadow: &Path) -> bool {
         "claude" => read(user_home().join(".claude.json"))
             .and_then(|v| v.get("projects")?.get(&shadow_text)?.get("hasTrustDialogAccepted")?.as_bool())
             .unwrap_or(false),
-        // Codex and opencode start in these folders without asking; pi gets --approve.
+        // Codex and opencode start in these folders without asking; pi gets --approve,
+        // and agy gets trustedWorkspaces via --settings.
         _ => true,
     }
 }
@@ -249,6 +280,12 @@ mod tests {
         assert_eq!(cmd("opencode", Some("t"), &[], Session::Continue)[1..], ["--continue", "--prompt", "t"]);
         let no = command("opencode", "m", "/", Path::new("/s"), None, &[], Session::Resume);
         assert!(no.unwrap_err().contains("use -c"));
+        let settings = Path::new("/s").join(".agents").join("ra-settings.json").display().to_string();
+        assert_eq!(cmd("agy", Some("t"), &["--model", "m"], Session::Continue)[1..],
+                   ["--settings", &settings, "--continue", "--model", "m", "-i", "t"]);
+        assert_eq!(cmd("agy", None, &[], Session::New)[1..], ["--settings", &settings]);
+        let no = command("agy", "m", "/", Path::new("/s"), None, &[], Session::Resume);
+        assert!(no.unwrap_err().contains("use -c"));
     }
 
     #[test]
@@ -268,6 +305,16 @@ mod tests {
         assert_eq!(oc["permissions"][0], json!({"action": "shell", "resource": "*", "effect": "deny"}));
         assert_eq!(oc["permissions"][5], json!({"action": "remote_*", "resource": "*", "effect": "ask"}));
         assert_eq!(oc["permissions"][6]["action"], "remote_Read");
+        let agy_mcp = read(".agents/mcp_config.json");
+        assert_eq!(agy_mcp["mcpServers"]["remote"]["args"][6], "agy");
+        assert_eq!(agy_mcp["mcpServers"]["remote"]["timeoutSeconds"], 660);
+        assert_eq!(agy_mcp["mcpServers"]["remote"]["tools"]["Bash"]["eager"], true);
+        assert_eq!(agy_mcp["mcpServers"]["remote"]["tools"]["Worker"]["eager"], true);
+        let agy_cfg = read(".agents/ra-settings.json");
+        assert_eq!(agy_cfg["trustedWorkspaces"], json!([dir.display().to_string()]));
+        assert_eq!(agy_cfg["permissions"]["deny"], json!(["command(*)", "read_file(*)", "write_file(*)"]));
+        assert_eq!(agy_cfg["permissions"]["allow"],
+                   json!(["mcp(remote/Read)", "mcp(remote/Grep)", "mcp(remote/Glob)", "mcp(remote/BashOutput)"]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

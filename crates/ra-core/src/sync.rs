@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::project::{self, write_file, Marker};
 use crate::{agents, hc};
 
-pub const INSTRUCTION_FILES: [&str; 3] = ["CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md"];
+pub const INSTRUCTION_FILES: [&str; 4] = ["CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md", "GEMINI.md"];
 const SKILL_ROOTS: [&str; 2] = [".claude/skills", ".agents/skills"];
 const WHOLE_DIRS: [&str; 2] = [".claude/commands", ".claude/agents"];
 /// Files named in a skill's note before the rest are counted.
@@ -215,7 +215,7 @@ pub fn prepare(machine: &str, cwd: &str, agent: &str) -> Result<(PathBuf, Vec<St
         warnings.push(format!("could not copy the remote project's skills: {e}"));
     }
     let text = context_md(machine, cwd, &texts);
-    // Claude Code reads the first; Codex, pi and opencode the second.
+    // Claude Code reads the first; Codex, pi, opencode and agy the second.
     for name in ["CLAUDE.md", "AGENTS.md"] {
         write_file(&shadow.join(name), &text).map_err(io)?;
     }

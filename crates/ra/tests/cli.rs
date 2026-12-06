@@ -77,14 +77,17 @@ fn launcher_on_a_real_machine() {
     t.check("dry run: pi", out.ends_with("pi --approve --no-builtin-tools --continue"), &out);
     let (_, out, _) = ra.run(&["-n", "-a", "opencode", "-c", m, "/tmp", "do x"]);
     t.check("dry run: opencode", out.ends_with("opencode --continue --prompt 'do x'"), &out);
-    let (code, _, err) = ra.run(&["-n", "-a", "agy", m, "/tmp"]);
-    t.check("an agent ra does not know is refused", code != 0 && err.contains("agy"), &err);
+    let (_, out, _) = ra.run(&["-n", "-a", "agy", "-c", m, "/tmp", "do x"]);
+    t.check("dry run: agy",
+            out.ends_with(&format!("agy --settings {shadow}/.agents/ra-settings.json --continue -i 'do x'")), &out);
     let (_, out, _) = ra.run(&["-n", "-r", m, "/tmp"]);
     t.check("dry run: -r opens claude's list", out.contains("&& claude --resume --mcp-config"), &out);
     let (_, out, _) = ra.run(&["-n", "-r", "-a", "codex", m, "/tmp"]);
     t.check("dry run: -r opens codex's list", out.contains("&& codex resume -c "), &out);
     let (code, _, err) = ra.run(&["-n", "-r", "-a", "opencode", m, "/tmp"]);
-    t.check("-r is refused for an agent without a list", code != 0 && err.contains("use -c"), &err);
+    t.check("-r is refused for opencode", code != 0 && err.contains("use -c"), &err);
+    let (code, _, err) = ra.run(&["-n", "-r", "-a", "agy", m, "/tmp"]);
+    t.check("-r is refused for agy", code != 0 && err.contains("use -c"), &err);
     let (code, _, err) = ra.run(&["-n", "-r", "-c", m, "/tmp"]);
     t.check("-c with -r is refused", code != 0 && err.contains("do not go together"), &err);
     t.check("dry run writes nothing", !projects.exists(), "");
@@ -110,9 +113,10 @@ fn launcher_on_a_real_machine() {
     }
     let fake = fake.display().to_string();
     let made = ["ra-mcp.json", ".pi/mcp.json", "opencode.json",
+                ".agents/mcp_config.json", ".agents/ra-settings.json",
                 ".ra/project.json", "AGENTS.md", "CLAUDE.md"];
     let read = |rel: &str| std::fs::read_to_string(Path::new(&shadow).join(rel)).unwrap_or_default();
-    for agent in ["claude", "pi", "opencode", "codex"] {
+    for agent in ["claude", "pi", "opencode", "agy", "codex"] {
         ra.env.push((format!("RA_{}", agent.to_uppercase()), fake.clone()));
         let (code, out, err) = ra.run(&["-a", agent, m, "/tmp"]);
         t.check(&format!("start as {agent}: runs in the project's folder, every agent's files written"),
@@ -145,6 +149,8 @@ fn launcher_on_a_real_machine() {
     t.check("check: an unseen folder is not trusted for claude", code == 1 && out == shadow, (code, &out));
     let (code, out, _) = ra.run(&["check", "-a", "pi", m, "/tmp"]);
     t.check("check: pi does not ask", code == 0, (code, &out));
+    let (code, out, _) = ra.run(&["check", "-a", "agy", m, "/tmp"]);
+    t.check("check: agy does not ask", code == 0, (code, &out));
     let (code, out, err) = ra.run(&["rm", m, "/tmp"]);
     t.check("rm: forgets the project and its folder",
             code == 0 && !Path::new(&shadow).exists() && ra.run(&["ls"]).1.is_empty(), (&out, &err));

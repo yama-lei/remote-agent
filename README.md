@@ -8,7 +8,7 @@ Remote Agent (ra) 是一个依赖herdr-core构建的工具，用于方便地赋�
 ![ra-cli-preview](image.png)
 
 <!-- TODO： 加上中文注释 -->
-Run your coding agent (Claude Code, Codex, pi or opencode) on your computer,
+Run your coding agent (Claude Code, Codex, pi, opencode or agy) on your computer,
 with your login and network, while its hands work on a remote machine managed
 by [hc](https://herdr.dev) (herdr-core). The remote machine only needs `hc`.
 
@@ -30,7 +30,7 @@ Three parts:
   install herdr-core:
   - macOS / Linux: `curl -fsSL https://releases.herdr.dev/core/install.sh | sh`
   - Windows: `powershell -c "irm https://releases.herdr.dev/core/install.ps1 | iex"`
-- One or more agents: `claude`, `codex`, `pi`, `opencode`
+- One or more agents: `claude`, `codex`, `pi`, `opencode`, `agy`
 - Remote machine: `rg` and `git` recommended (falls back to `grep`/`find`
   without `rg`; nothing to undo edits with without `git`)
 
@@ -70,7 +70,7 @@ ra a100                     # browse a100's folders
 ra a100 ~/proj              # work in ~/proj on a100
 ra a100 ~/proj "task"       # with a first message
 ra -                        # the most recent project
-ra -a codex a100 ~/proj     # with Codex; also pi, opencode
+ra -a codex a100 ~/proj     # with Codex; also pi, opencode, agy
 ra -c a100 ~/proj           # continue the project's last conversation
 ra -r a100 ~/proj           # choose from the agent's list of this project's conversations
 ra a100 ~/proj -- --model x # anything after -- goes to the agent
@@ -217,24 +217,21 @@ passcode only with people you would give a shell to, and stop `ra serve` when do
 
 ## Agents
 
-| | Claude Code | Codex | pi | opencode |
-|---|---|---|---|---|
-| Remote tools | `--mcp-config ra-mcp.json` | `-c mcp_servers.remote…` | `.pi/mcp.json` | `opencode.json` |
-| Local file and shell tools | off | **stay on** (Codex cannot turn them off) | off (`--no-builtin-tools`) | denied by permission rules |
-| Read, Grep, Glob, BashOutput | no prompt | no prompt | no prompt | no prompt |
-| Bash, Write, Edit, Worker | your permission mode | asks | no prompt (pi never asks) | asks |
-| `-c` | `--continue` | `resume --last` | `--continue` | `--continue` |
-| `-r` | `--resume` | `resume` | `--resume` | not available |
+| | Claude Code | Codex | pi | opencode | agy |
+|---|---|---|---|---|---|
+| Remote tools | `--mcp-config ra-mcp.json` | `-c mcp_servers.remote…` | `.pi/mcp.json` | `opencode.json` | `.agents/mcp_config.json` |
+| Local file and shell tools | off | **stay on** (Codex cannot turn them off) | off (`--no-builtin-tools`) | denied by permission rules | denied by `--settings` rules |
+| Read, Grep, Glob, BashOutput | no prompt | no prompt | no prompt | no prompt | no prompt |
+| Bash, Write, Edit, Worker | your permission mode | asks | no prompt (pi never asks) | asks | your permission mode |
+| `-c` | `--continue` | `resume --last` | `--continue` | `--continue` | `--continue` |
+| `-r` | `--resume` | `resume` | `--resume` | not available | not available |
 
-Every start (and `ra init`) writes the settings of all four agents, so you can
+Every start (and `ra init`) writes the settings of all five agents, so you can
 switch agents in a project without preparing it again.
 
 With Codex, the generated `AGENTS.md` says its own shell and patch tools act
 on your computer and the project's work goes through `mcp__remote__*`. That is
 an instruction, not a lock: watch for a local `exec` where a remote one was meant.
-
-agy (Antigravity CLI) is not supported: it only reads MCP servers from its
-user-level settings, which cannot point at one machine per project.
 
 ## What a session gets
 
@@ -268,7 +265,7 @@ Each remote project has a local folder,
 | `RA_HC` | `hc` | the `hc` binary |
 | `RA_CLOUDFLARED` | `cloudflared` | the `cloudflared` binary (`ra serve`) |
 | `RA_SERVE_PASSCODE` | random | a fixed passcode for `ra serve` |
-| `RA_CLAUDE`, `RA_CODEX`, `RA_PI`, `RA_OPENCODE` | the agent's name | the program to run for that agent |
+| `RA_CLAUDE`, `RA_CODEX`, `RA_PI`, `RA_OPENCODE`, `RA_AGY` | the agent's name | the program to run for that agent |
 
 ## Limits
 
