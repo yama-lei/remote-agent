@@ -1,11 +1,8 @@
-// Remote project: run Claude Code, Codex, pi, opencode or agy on this computer with
-// its hands on an hc machine, through `ra`. First a list of recent remote projects
-// and machines; choosing a machine opens its folders to walk through, and choosing
-// a recent project asks whether to start a new session or go on with an old one.
-// Type to filter; a word starting with / or ~ is a folder to go to.
-// ↑/↓ move, Enter chooses, Backspace on an empty box goes up a folder,
-// Tab changes the agent, Esc goes back and then leaves.
-// The space it opens is local: the agent runs here with this computer's login.
+// Remote project: run Claude Code, Codex, pi, opencode or agy with its hands on
+// any machine `ra` reaches (`ra://` host, `ssh://`, `--via`, `hc://`, or `local`
+// when using a remote `--brain`). Paste any `ra://` or `ssh://` URI directly into
+// the box to add a machine, toggle Brain in the header for reverse/3-way mode, or
+// click "Hosts" to manage saved machines.
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
@@ -14,6 +11,7 @@ import { run, exec, home, theme, props, closeOverlay, notify } from "herdr";
 const RA = "ra"; // on PATH; see the README's install step
 const MISSING = "Could not run `ra`. Run install.sh (install.ps1 on Windows) from the remote-agent folder, then open this again.";
 const ROOM = 13; // rows shown at once; the list follows the selection
+const URI_RE = /^(ra|wss?|https?|ssh|hc):\/\//i;
 
 const ago = (at) => {
   const s = Math.max(0, Date.now() / 1000 - (at || 0));
@@ -30,22 +28,31 @@ export default class RemoteProject extends View {
     this.at = 0;
     this.recent = [];
     this.machines = [];
+    this.savedHosts = [];
     this.agents = ["claude"];
     this.agent = "claude";
     this.agentChosen = false; // a recent project keeps its own agent until Tab
+    this.brain = "local";     // "local" or a saved `kind === "host"` machine
+    this.manage = false;      // host management sub-view
     this.resumable = [];      // agents that can open their list of conversations
     this.project = null;      // a chosen recent project, while asking which session
     this.machine = null;      // set while walking a machine's folders
     this.listing = null;      // { path, dirs: [{ name, git }] }
     this.busy = "Loading…";
     this.note = null;
-    this.input = InputState.new({ placeholder: "Machine, project, or a folder like ~/api…" });
+    this.input = InputState.new({ placeholder: "Machine, project, ~/dir, or paste ra:// / ssh:// URI…" });
     this.input.on("change", (_e, cx) => { this.filter = this.input.value(); this.at = 0; this.note = null; cx.notify(); });
     this.input.on("submit", () => this.choose(this.rows()[this.at]));
     this.input.focus();
     cx.timer.after(600, () => this.input.focus());
     this.handle = cx.focus_handle();
-    cx.spawn(async (cx) => {
+    this.refresh();
+  }
+
+  refresh() {
+    this.busy = "Loading…";
+    this.cx.notify();
+    this.cx.spawn(async (cx) => {
       try {
         const r = await exec(RA, ["ls", "--json"]);
         const got = JSON.parse(r.stdout);
@@ -53,15 +60,32 @@ export default class RemoteProject extends View {
         this.machines = got.machines ?? [];
         this.resumable = got.resumable ?? [];
         if (got.agents?.length) this.agents = got.agents;
-        this.agent = this.agents[0];
-        if (!got.hc) this.note = `hc (herdr-core) is not installed. Install it with:  ${got.install}`;
-        else if (got.error) this.note = got.error;
-      } catch (e) {
+        if (!this.agents.includes(this.agent)) this.agent = this.agents[0];
+        try {
+          const hr = await exec(RA, ["hosts", "--json"]);
+          this.savedHosts = JSON.parse(hr.stdout) ?? [];
+        } catch {
+          this.savedHosts = [];
+        }
+        if (this.brain !== "local" && !this.brainChoices().includes(this.brain)) this.brain = "local";
+        if (got.error) this.note = got.error;
+      } catch {
         this.note = MISSING;
       }
       this.busy = null;
       cx.notify();
     });
+  }
+
+  brainChoices() {
+    const hosts = this.machines.filter((m) => m.kind === "host").map((m) => m.name);
+    return ["local", ...hosts];
+  }
+
+  nextBrain() {
+    const all = this.brainChoices();
+    if (all.length <= 1) return;
+    this.brain = all[(all.indexOf(this.brain) + 1) % all.length];
   }
 
   close() {
@@ -76,6 +100,15 @@ export default class RemoteProject extends View {
 
   rows() {
     const f = this.filter.trim();
+    if (URI_RE.test(f)) {
+      return [{ kind: "add_uri", uri: f }];
+    }
+    if (this.manage) {
+      const low = f.toLowerCase();
+      return this.savedHosts
+        .filter((h) => !low || h.name.toLowerCase().includes(low) || (h.target ?? "").toLowerCase().includes(low))
+        .map((h) => ({ kind: "saved_host", ...h }));
+    }
     if (this.project) {
       const agent = this.projectAgent();
       const all = [
@@ -104,14 +137,66 @@ export default class RemoteProject extends View {
     const terms = words.filter((w) => w !== folder).map((w) => w.toLowerCase());
     const has = (text) => terms.every((w) => text.toLowerCase().includes(w));
     const up = new Set(this.machines.filter((m) => m.state === "connected").map((m) => m.name));
+    if (this.brain !== "local") up.add("local");
     const out = [];
     for (const r of this.recent) {
-      if (up.has(r.machine) && has(`${r.machine}:${r.cwd}`) && (!folder || r.cwd.includes(folder.replace(/^~/, "")))) out.push({ kind: "recent", ...r });
+      if (up.has(r.machine) && has(`${r.machine}:${r.cwd}`) && (!folder || r.cwd.includes(folder.replace(/^~/, "")))) {
+        out.push({ kind: "recent", ...r });
+      }
+    }
+    if (this.brain !== "local" && has("local")) {
+      out.push({ kind: "machine", machine: "local", transport: "local", cwd: folder, state: "connected", why: "this computer" });
     }
     for (const m of this.machines) {
-      if (has(m.name)) out.push({ kind: up.has(m.name) ? "machine" : "down", machine: m.name, cwd: folder, state: m.state, why: m.why });
+      if (has(m.name)) {
+        out.push({
+          kind: up.has(m.name) ? "machine" : "down",
+          machine: m.name,
+          transport: m.kind ?? "hc",
+          cwd: folder,
+          state: m.state,
+          why: m.why,
+        });
+      }
     }
     return out;
+  }
+
+  addUri(uri) {
+    this.busy = "Connecting & adding host…";
+    this.note = null;
+    this.cx.notify();
+    this.cx.spawn(async (cx) => {
+      try {
+        const r = await exec(RA, ["add", uri]);
+        if (r.code && r.code !== 0) throw new Error(r.stderr || r.stdout || "ra add failed");
+        notify({ title: "Host added", body: (r.stdout || uri).trim(), timeout: 3000 });
+        this.clear();
+        this.manage = false;
+        this.refresh();
+      } catch (e) {
+        this.busy = null;
+        this.note = String(e?.message ?? e);
+        cx.notify();
+      }
+    });
+  }
+
+  removeHost(name) {
+    this.busy = `Removing ${name}…`;
+    this.note = null;
+    this.cx.notify();
+    this.cx.spawn(async (cx) => {
+      try {
+        await exec(RA, ["rm-host", name]);
+        notify({ title: "Host removed", body: name, timeout: 2500 });
+        this.refresh();
+      } catch (e) {
+        this.busy = null;
+        this.note = String(e?.message ?? e);
+        cx.notify();
+      }
+    });
   }
 
   // Read a folder on the machine and show it; `select` puts the cursor on that name.
@@ -150,6 +235,7 @@ export default class RemoteProject extends View {
 
   back() {
     if (this.filter) this.clear();
+    else if (this.manage) this.manage = false;
     else if (this.project) this.project = null;
     else if (this.listing) { this.listing = null; this.machine = null; this.note = null; }
     else return this.close();
@@ -158,6 +244,8 @@ export default class RemoteProject extends View {
 
   choose(r) {
     if (!r || this.busy) return;
+    if (r.kind === "add_uri") return this.addUri(r.uri);
+    if (r.kind === "saved_host") return this.removeHost(r.name);
     if (r.kind === "recent") { this.project = r; this.clear(); return this.cx.notify(); }
     if (r.kind === "session") return this.go(this.project.machine, this.project.cwd, this.projectAgent(), r.session);
     if (r.kind === "open") return this.go(this.machine, this.listing.path, this.agent);
@@ -178,9 +266,19 @@ export default class RemoteProject extends View {
     this.close();
     const leaf = cwd.replace(/\/+$/, "").split("/").pop() || "/";
     const flag = { continue: ["-c"], resume: ["-r"] }[session] ?? [];
-    // A local space: `ra` checks the machine and the folder and says why if it can't start.
-    run("space.new", { name: `${machine}:${leaf}`, folder: home(), machine: "", argv: [RA, "-a", agent, ...flag, machine, cwd] });
-    notify({ title: `Remote ${agent}`, body: `${machine}:${cwd}`, timeout: 3000 });
+    const brainFlag = this.brain !== "local" ? ["--brain", this.brain] : [];
+    const label = this.brain !== "local" ? `${this.brain}→${machine}:${leaf}` : `${machine}:${leaf}`;
+    run("space.new", {
+      name: label,
+      folder: home(),
+      machine: "",
+      argv: [RA, ...brainFlag, "-a", agent, ...flag, machine, cwd],
+    });
+    notify({
+      title: this.brain !== "local" ? `Brain ${this.brain} (${agent})` : `Remote ${agent}`,
+      body: `${machine}:${cwd}`,
+      timeout: 3000,
+    });
   }
 
   nextAgent() {
@@ -197,10 +295,12 @@ export default class RemoteProject extends View {
     const row = (r, i) => {
       const dim = r.kind === "down";
       let mark = " ", markColor = t.dim, name = "", rest = "", tail = "";
-      if (r.kind === "recent") { mark = "●"; markColor = t.accent; name = r.machine; rest = r.cwd; tail = `${r.agent ?? "claude"} · ${ago(r.at)}`; }
-      else if (r.kind === "machine") { mark = "+"; name = r.machine; rest = r.cwd ?? ""; tail = r.cwd ? "go to folder" : "choose a folder"; }
+      if (r.kind === "add_uri") { mark = "+"; markColor = t.accent; name = "Add machine"; rest = r.uri.split("?")[0]; tail = "Enter to connect"; }
+      else if (r.kind === "saved_host") { mark = "×"; markColor = t.blocked; name = r.name; rest = r.target ?? ""; tail = `${r.kind_label ?? r.kind} · Enter to remove`; }
+      else if (r.kind === "recent") { mark = "●"; markColor = t.accent; name = r.machine; rest = r.cwd; tail = `${r.agent ?? "claude"} · ${ago(r.at)}`; }
+      else if (r.kind === "machine") { mark = "+"; name = r.machine; rest = r.cwd ?? ""; tail = `${r.transport ?? "hc"} · ${r.cwd ? "go to folder" : "browse"}`; }
       else if (r.kind === "down") { mark = "×"; markColor = t.blocked; name = r.machine; tail = r.state ?? "down"; }
-      else if (r.kind === "open") { mark = "✓"; markColor = t.done ?? t.accent; name = "Open this folder"; rest = this.listing.path; tail = this.agent; }
+      else if (r.kind === "open") { mark = "✓"; markColor = t.done ?? t.accent; name = "Open this folder"; rest = this.listing.path; tail = this.brain !== "local" ? `${this.brain}→${this.agent}` : this.agent; }
       else if (r.kind === "parent") { mark = "←"; name = ".."; tail = "up one folder"; }
       else if (r.kind === "session") { mark = r.session === "new" ? "+" : "↻"; markColor = t.accent; name = r.name; tail = this.projectAgent(); }
       else if (r.kind === "goto") { mark = "→"; markColor = t.accent; name = `Go to ${r.path}`; }
@@ -219,9 +319,10 @@ export default class RemoteProject extends View {
     const list = [];
     rows.slice(top, top + ROOM).forEach((r, k) => {
       const i = top + k;
-      const first = !this.listing && !this.project; // the opening list has two headed parts
+      const first = !this.listing && !this.project && !this.manage && r.kind !== "add_uri";
       if (first && r.kind === "recent" && i === 0) list.push(head("Recent"));
       if (first && r.kind !== "recent" && (i === 0 || rows[i - 1].kind === "recent")) list.push(head("Machines"));
+      if (this.manage && i === 0) list.push(head("Saved hosts (paste ra:// or ssh:// above to add; Enter removes)"));
       list.push(row(r, i));
     });
     const chip = (a) =>
@@ -232,8 +333,41 @@ export default class RemoteProject extends View {
         .when(a !== this.agent, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover)))
         .on_click((_e, cx) => { this.agent = a; this.agentChosen = true; cx.notify(); })
         .child(a);
-    const title = this.project ? `${this.project.machine}:${this.project.cwd}` : this.listing ? `${this.machine}:${this.listing.path}` : "Remote project";
-    const empty = this.busy ?? (!rows.length ? (this.filter || this.listing || this.project ? "Nothing matches." : this.note ? "" : "No machines. Add one with hc machine add.") : null);
+    const brainChoices = this.brainChoices();
+    const brainChip = brainChoices.length > 1
+      ? div()
+          .id("brain-toggle")
+          .px(8).h(22).flex().items_center().rounded(6).text_size(11.5).cursor_pointer()
+          .border_1().border_color(this.brain !== "local" ? t.accent : t.border)
+          .text_color(this.brain !== "local" ? t.accent : t.muted)
+          .on_click((_e, cx) => { this.nextBrain(); cx.notify(); })
+          .child(`brain:${this.brain}`)
+      : null;
+    const manageBtn = div()
+      .id("manage-hosts")
+      .px(8).h(22).flex().items_center().rounded(6).text_size(11.5).cursor_pointer()
+      .when(this.manage, (el) => el.bg(t.hover).text_color(t.foreground).font_semibold())
+      .when(!this.manage, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover)))
+      .on_click((_e, cx) => { this.manage = !this.manage; this.clear(); cx.notify(); })
+      .child(this.manage ? "Done" : "Hosts");
+
+    const title = this.manage
+      ? "Manage hosts"
+      : this.project
+        ? `${this.project.machine}:${this.project.cwd}`
+        : this.listing
+          ? `${this.machine}:${this.listing.path}`
+          : "Remote project";
+    const empty = this.busy ?? (!rows.length
+      ? (this.filter || this.listing || this.project
+          ? "Nothing matches."
+          : this.manage
+            ? "No saved hosts. Paste a ra:// or ssh:// URI above to add one."
+            : this.note
+              ? ""
+              : "No machines yet. Paste a ra:// or ssh:// URI above to add one.")
+      : null);
+
     return v_flex()
       .id("remote-agent")
       .track_focus(this.handle)
@@ -254,6 +388,8 @@ export default class RemoteProject extends View {
       })
       .child(h_flex().items_center().gap(6)
         .child(div().flex_1().truncate().text_size(15).font_semibold().text_color(t.foreground).child(title))
+        .when(Boolean(brainChip), (el) => el.child(brainChip))
+        .child(manageBtn)
         .children(this.agents.map(chip)))
       .child(h_flex().h(36).flex_none().px(10).items_center().rounded(9).border_1().border_color(t.accent).bg(t.background)
         .child(Input.new(this.input).flex_1().h_full().text_size(12.8).text_color(t.foreground)))
@@ -261,7 +397,14 @@ export default class RemoteProject extends View {
       .child(v_flex().id("ra-list").min_h(0).children(list))
       .when(Boolean(empty), (el) => el.child(div().px(10).pb(4).text_size(12).text_color(t.dim).child(empty ?? "")))
       .child(h_flex().px(10).pt(2).text_size(11).text_color(t.dim)
-        .child(div().flex_1().child(this.project ? "↑↓ move · Enter start · Tab agent · Esc back" : this.listing ? "↑↓ move · Enter choose · Backspace up · Tab agent · Esc back" : "↑↓ move · Enter choose · Tab agent · Esc close"))
+        .child(div().flex_1().child(
+          this.manage
+            ? "Paste ra:// or ssh:// URI to add · Enter removes · Esc back"
+            : this.project
+              ? "↑↓ move · Enter start · Tab agent · Esc back"
+              : this.listing
+                ? "↑↓ move · Enter choose · Backspace up · Tab agent · Esc back"
+                : "↑↓ move · Enter choose · Paste ra:// or ssh:// to add · Tab agent · Esc close"))
         .when(rows.length > ROOM, (el) => el.child(div().child(`${this.at + 1}/${rows.length}`))));
   }
 }

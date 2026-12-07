@@ -71,7 +71,7 @@ if command -v pi >/dev/null 2>&1 || [ -d "$pi_home" ]; then
   ext="$pi_home/extensions/remote-agent"
   if wanted "$RA_INSTALL_PI" RA_INSTALL_PI "Install the pi extension (/remote) into $ext?"; then
     mkdir -p "$ext"
-    for file in index.ts core.ts picker.ts; do cp "$here/pi/remote-agent/$file" "$ext/"; done
+    for file in index.ts core.ts picker.ts; do cp "$here/thirdparty_plugin/pi/remote-agent/$file" "$ext/"; done
     echo "pi extension -> $ext (restart pi, or /reload)"
   fi
 else
@@ -84,7 +84,7 @@ if [ ! -d "$app/mods" ]; then
 elif wanted "$RA_INSTALL_MODS" RA_INSTALL_MODS "Install the herdr-app mods (remote-agent, ra-new-menu) into $app/mods?"; then
   for mod in remote-agent ra-new-menu; do
     mkdir -p "$app/mods/$mod"
-    cp "$here/mod/$mod/main.js" "$here/mod/$mod/mod.json" "$app/mods/$mod/"
+    cp "$here/thirdparty_plugin/herdr/mod/$mod/main.js" "$here/thirdparty_plugin/herdr/mod/$mod/mod.json" "$app/mods/$mod/"
     echo "mod -> $app/mods/$mod"
     if command -v herdr-app >/dev/null 2>&1; then herdr-app check "$app/mods/$mod"; fi
   done

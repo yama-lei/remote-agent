@@ -46,26 +46,24 @@ function program(name: string, override: string | undefined): string {
 }
 
 const raBin = () => program("ra", process.env.RA_BIN);
-const hcBin = () => program("hc", process.env.RA_HC);
 
 interface Listing {
 	recent: { machine: string; cwd: string; agent: string; at: number }[];
-	machines: { name: string; state: string }[];
+	machines: { name: string; kind?: string; state: string }[];
 	hc: boolean;
 	install: string;
 	error: string | null;
 }
 
-/** `!command` in a remote session runs in the project's folder on the machine. */
+/** `!command` in a remote session runs in the project's folder on the machine via `ra exec`. */
 function remoteShell(remote: Remote): BashOperations {
 	return {
 		exec: (command, _cwd, { onData, signal, timeout }) =>
 			new Promise((resolve, reject) => {
 				const seconds = Math.min(Math.ceil(timeout || 600), 600);
 				const child = spawn(
-					hcBin(),
-					["exec", "--on", remote.machine, "--cwd", remote.cwd, "--timeout", String(seconds),
-						"--", "bash", "-lc", command],
+					raBin(),
+					["exec", remote.machine, "--cwd", remote.cwd, "--timeout", String(seconds), "--", command],
 					{ stdio: ["ignore", "pipe", "pipe"] },
 				);
 				const abort = () => child.kill();
@@ -106,7 +104,6 @@ export default function (pi: ExtensionAPI) {
 
 	async function chooseProject(ctx: ExtensionCommandContext) {
 		const data = await listing();
-		if (!data.hc) throw new Error(`hc not found. Install herdr-core:\n${data.install}`);
 		if (data.error) ctx.ui.notify(data.error, "warning");
 		type Choice = { machine: string; dir?: string };
 		const items: Item<Choice>[] = data.recent.map((r) => ({
@@ -114,12 +111,15 @@ export default function (pi: ExtensionAPI) {
 			detail: `${ago(r.at * 1000)} · ${r.agent}`,
 			value: { machine: r.machine, dir: r.cwd },
 		}));
-		items.push(...machines.map((name) => ({
-			label: name,
-			detail: "browse folders",
-			value: { machine: name },
+		const connected = data.machines.filter((m) => m.state === "connected");
+		items.push(...connected.map((m) => ({
+			label: m.name,
+			detail: m.kind ? `browse folders · ${m.kind}` : "browse folders",
+			value: { machine: m.name },
 		})));
-		if (items.length === 0) throw new Error("no connected machine; add one with: hc machine add user@host");
+		if (items.length === 0) {
+			throw new Error("no connected machine; add one with `ra add <ra://...|ssh://...>` or `hc machine add`");
+		}
 		return pick(ctx, "⇄ Remote project", items);
 	}
 
@@ -256,9 +256,9 @@ export default function (pi: ExtensionAPI) {
 		let redraw = () => {};
 		const refreshBranch = async () => {
 			const result = await pi.exec(
-				hcBin(),
-				["exec", "--on", target.machine, "--cwd", target.cwd, "--timeout", "10",
-					"--", "git", "branch", "--show-current"],
+				raBin(),
+				["exec", target.machine, "--cwd", target.cwd, "--timeout", "10",
+					"--", "git branch --show-current"],
 				{ timeout: 15_000 },
 			);
 			branch = result.code === 0 ? result.stdout.trim() : "";

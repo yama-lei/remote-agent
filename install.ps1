@@ -67,7 +67,7 @@ if ((Get-Command pi -ErrorAction SilentlyContinue) -or (Test-Path $piHome)) {
     if (Wanted $env:RA_INSTALL_PI "RA_INSTALL_PI" "Install the pi extension (/remote) into $ext?") {
         New-Item -ItemType Directory -Force -Path $ext | Out-Null
         foreach ($file in "index.ts", "core.ts", "picker.ts") {
-            Copy-Item -Force (Join-Path $here "pi\remote-agent\$file") $ext
+            Copy-Item -Force (Join-Path $here "thirdparty_plugin\pi\remote-agent\$file") $ext
         }
         Write-Host "pi extension -> $ext (restart pi, or /reload)"
     }
@@ -82,7 +82,7 @@ if (-not (Test-Path (Join-Path $app "mods"))) {
     foreach ($mod in "remote-agent", "ra-new-menu") {
         $to = Join-Path $app "mods\$mod"
         New-Item -ItemType Directory -Force -Path $to | Out-Null
-        Copy-Item -Force (Join-Path $here "mod\$mod\main.js"), (Join-Path $here "mod\$mod\mod.json") $to
+        Copy-Item -Force (Join-Path $here "thirdparty_plugin\herdr\mod\$mod\main.js"), (Join-Path $here "thirdparty_plugin\herdr\mod\$mod\mod.json") $to
         Write-Host "mod -> $to"
         if (Get-Command herdr-app -ErrorAction SilentlyContinue) { herdr-app check $to }
     }

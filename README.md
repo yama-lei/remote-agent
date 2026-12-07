@@ -1,38 +1,29 @@
 # remote agent (`ra`)
 
-Remote Agent (ra) 是一个依赖herdr-core构建的工具，用于方便地赋予任何Agent更方便的远程编程能力。
-- 所有的认证和网络都是依赖本机： 不需要在对应服务器上安装Coding Agent、不需要在对应服务器登录、不需要在对应服务器配置纯净的网络环境
-- 减少封号风险： 只需要在本地登录一次Claude，不需要反代、不需要多机登录，网络环境统一、干净。
-- 技术实现： 将本机封装为mcp，启动agent连接远程服务器的项目（disable local的部分工具 + 通过mcp加上一些远程的工具）
-- 简单易用、依赖少 
-![ra-cli-preview](image.png)
+Remote Agent (`ra`) 是一个纯 Rust 单二进制工具，将 **AI Coding Agent 的“大脑（模型/账号/网络）”与“手脚（代码/Shell/工具环境）”彻底解耦**：
 
-<!-- TODO： 加上中文注释 -->
-Run your coding agent (Claude Code, Codex, pi, opencode or agy) on your computer,
-with your login and network, while its hands work on a remote machine managed
-by [hc](https://herdr.dev) (herdr-core). The remote machine only needs `hc`.
+- **零 `hc` 强依赖，多传输协议统一**：支持无 SSH 的 `ra host`（WSS + Cloudflare Tunnel）、普通 `ssh://`、任意 `--via` 通道（Docker / K8s / WSL / tailcat），并向下兼容已有 `hc://` 机器。
+- **多 Agent 通用**：原生支持 `claude`、`codex`、`pi`、`opencode`、`agy`。
+- **正向 / 反向 / 三端任意路由**：
+  - **正向（默认，模拟 Remote-SSH）**：本机跑 Agent，手脚在远端服务器；
+  - **反向（等价 `cc-remote`）**：账号/网络在远端 VPS（`--brain`），本机零安装 Agent、零登录，但代码和工具全在本机执行；
+  - **三端**：本机交互，大脑在 VPS，手脚在 GPU 机。
+- **多用户 VPS Brain 端 + 账号池 + 额度统计 + 内置 `/admin` Web 管理台**：每用户独立鉴权与目录隔离、共享 OAuth/API Key 多凭证池、自动采集 token/费用并支持配额拦截。
+- **纯 Rust 通用 ACP Proxy（`ra acp`）**：原生接入 Zed / `acpc` / paseo 等 ACP 客户端，统一还原原生 Diff、路径映射与细粒度权限审批（`acceptEdits` + 安全 Bash 前缀）。
+![ra-cli-preview](assets/image.png)
 
 Three parts:
 
-- **`ra`** — one binary, written in Rust. It is the launcher (starts an agent
-  bound to `machine:dir`, writes its MCP settings, copies skills and
-  `AGENTS.md`, keeps a list of recent projects, has a picker) and, as
-  `ra mcp`, the MCP server that maps file and shell tools to `hc` commands.
-- **`mod/remote-agent`** — herdr-app UI for the same picker.
-- **`mod/ra-new-menu`** — herdr-app's + menu with rows for remote projects.
-
-`ra` is only a launcher: the agent itself is the one you already use.
+- **`ra`** — one static binary, written in Rust (zero runtime dependencies). Acts as launcher/picker, standalone `LocalExecutor` + `ra mcp` server, `ra host` remote server (WSS + HTTP MCP + `/admin` Web UI), `ra acp` universal ACP proxy, and `ra serve` public Connector.
+- **`thirdparty_plugin/herdr/mod/{remote-agent,ra-new-menu}`** — herdr-app UI for picking projects, adding `ra://`/`ssh://` hosts inline, and toggling remote `--brain`.
+- **`thirdparty_plugin/pi/remote-agent`** — pi `/remote` extension (now uses `ra exec`, zero `hc` required).
 
 ## Requirements
 
-- `hc` on this computer, with at least one connected machine
-  (`hc machine add user@host`, `hc machine ls`). Without `hc`, `ra` offers to
-  install herdr-core:
-  - macOS / Linux: `curl -fsSL https://releases.herdr.dev/core/install.sh | sh`
-  - Windows: `powershell -c "irm https://releases.herdr.dev/core/install.ps1 | iex"`
-- One or more agents: `claude`, `codex`, `pi`, `opencode`, `agy`
-- Remote machine: `rg` and `git` recommended (falls back to `grep`/`find`
-  without `rg`; nothing to undo edits with without `git`)
+- **No `hc` required** for `ra://` (`ra host`), `ssh://`, `--via`, or `local`. (`hc` remains optional for legacy herdr-core machines and `Worker` terminals.)
+- `cloudflared` (only on the `ra host` / `ra serve` machine when using Cloudflare tunnels).
+- One or more coding agents on whichever side runs as **Brain**: `claude`, `codex`, `pi`, `opencode`, `agy`.
+- Target **Hand** machine: `rg` and `git` recommended (falls back cleanly without `rg`).
 
 ## Install
 
@@ -83,15 +74,70 @@ the same one. `RA_AGENT=codex` changes the default for new projects.
 Other commands:
 
 ```sh
-ra ls [--json]              # recent projects (JSON form is for the mods)
-ra rm <machine> [dir]       # forget one project, or all of a machine's
-ra init <machine> <dir>     # only make the project's local folder; prints its path
-ra sync [<machine> <dir>]   # copy skills and instructions again (no arguments: the project of the current folder)
-ra doctor                   # check hc, agents, machines
-ra dirs <machine> [dir]     # folders inside dir, as JSON (used by pickers)
-ra check [-a agent] <machine> <dir>   # would the agent start without asking to trust the folder?
-ra mcp --machine <m> --cwd <dir> --agent <a>   # the MCP server (stdio)
-ra serve [<machine> [<dir>]]  # share a machine as a remote connector (see below)
+ra add [<name>] <uri>             # save a machine: ra://..., ssh://..., hc://..., ws://..., wss://...
+ra add <name> --via "<cmd>"       # save a custom stdio transport (docker, kubectl, wsl, tailcat)
+ra hosts [--json]                 # list saved machines
+ra rm-host <name>                 # remove a saved machine
+ra ls [--json]                    # recent projects + all machines (saved + optional hc)
+ra rm <machine> [dir]             # forget one project, or all of a machine's
+ra exec <machine> [--cwd d] <cmd> # run a command on any machine
+ra init <machine> <dir>           # only make the project's local folder; prints its path
+ra sync [<machine> <dir>]         # copy skills and instructions again
+ra doctor                         # check ra, agents, saved hosts, and optional hc machines
+ra dirs <machine> [dir]           # folders inside dir, as JSON (used by pickers)
+ra check [-a agent] <machine> <dir>
+ra mcp --machine <m> --cwd <dir> --agent <a>
+ra node --stdio                   # speak the ra wire protocol over stdin/stdout
+ra serve [<machine> [<dir>]]      # share a machine as an OAuth 2.1 MCP connector
+```
+
+## No-SSH Remote Host (`ra host`), Multi-User Brain & Account Pool
+
+Expose any server without configuring SSH (single port for `/ws`, `/mcp`, `/health`, and `/admin`):
+
+```sh
+# On the remote server (or one-liner: ./install.sh host):
+ra host ~/proj
+# Prints:
+#   connect  ra://gpu01@xxxx.trycloudflare.com?token=...
+#   add      ra add gpu01 "ra://gpu01@xxxx.trycloudflare.com?token=..."
+#   admin UI https://xxxx.trycloudflare.com/admin
+
+# On your computer (no local Hub, no SSH, no hc needed):
+ra add "ra://gpu01@xxxx.trycloudflare.com?token=..."
+ra gpu01 ~/proj                            # forward: local agent -> remote gpu01
+ra --brain vps local ~/proj                # reverse: remote VPS agent -> local files/shell
+ra --brain vps gpu01 ~/proj                # 3-way: VPS brain -> gpu01 hand
+```
+
+### Multi-User Brain, OAuth/API-Key Credential Pool & Usage Quotas
+
+On a shared VPS running `ra host`, manage isolated tenant users, a shared pool of OAuth profiles / API keys, and usage quotas via CLI or the built-in Web Console at `GET /admin`:
+
+```sh
+# Create isolated users (each gets a dedicated ra://user@host?token=... URI & isolated directory)
+ra host user add alice --daily-usd 5.0 --max-concurrent 2 --origin https://vps.example.com
+ra host user ls
+
+# Add OAuth profile accounts and/or API-key accounts to the pool
+ra host account add claude claude-pro-1 --oauth
+ra host account login claude claude-pro-1
+ra host account add claude claude-api-1 --api-key sk-ant-...
+ra host account ls
+
+# Inspect per-user and per-account token & USD usage
+ra host usage --days 30
+```
+
+## Universal ACP Proxy (`ra acp`)
+
+Point any ACP client (Zed, `acpc`, paseo) at `ra acp` for native diff rendering, path rewriting, and unified fine-grained permissions (auto-allow read-only tools, in-project `acceptEdits`, and safe Bash prefix allow-listing blocking compound commands):
+
+```json
+"agent_servers": {
+  "Claude (gpu01)": { "command": "ra", "args": ["acp", "-a", "claude", "gpu01", "/srv/app"] },
+  "Claude (VPS Brain -> Local)": { "command": "ra", "args": ["acp", "--brain", "vps", "-a", "claude", "local"] }
+}
 ```
 
 ## The picker
@@ -278,9 +324,9 @@ Each remote project has a local folder,
 ## Test
 
 ```sh
-cargo test                                   # unit tests
-RA_TEST_MACHINES=a100,tencent cargo test     # also the launcher and the MCP tools, on real machines
-node --test pi/remote-agent/core.test.ts     # the pi extension's helpers
+cargo test                                         # unit tests + standalone/host/serve/brain/acp E2E tests (no hc needed)
+RA_TEST_MACHINES=a100,tencent cargo test           # also legacy hc launcher & MCP tests on real hc machines
+node --test thirdparty_plugin/pi/remote-agent/core.test.ts
 ```
 
 The machine tests work in a fresh directory under `/tmp` on the first machine

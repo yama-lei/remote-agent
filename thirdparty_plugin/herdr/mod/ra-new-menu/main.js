@@ -62,6 +62,7 @@ export default class RaNewMenu extends View {
     this.agents = shared(KNOWN)?.[where] ?? [];
     this.ra = [];        // agents `ra` can start here
     this.there = [];     // agents installed on the project's machine
+    this.targetKind = "hc";
     this.target = machine && cwd ? { machine, cwd, remoteSpace: true } : null;
     this.handle = cx.focus_handle();
     this.handle.focus();
@@ -84,9 +85,11 @@ export default class RaNewMenu extends View {
         const got = JSON.parse((await exec(RA, ["ls", "--json"])).stdout);
         const own = this.target.agent;
         this.ra = (got.agents ?? []).sort((a, b) => (b === own) - (a === own));
+        const info = (got.machines ?? []).find((m) => m.name === this.target.machine);
+        this.targetKind = info?.kind ?? "hc";
       } catch { this.noRa = true; }
       cx.notify();
-      if (this.target.remoteSpace) return;
+      if (this.target.remoteSpace || this.targetKind !== "hc") return;
       try {
         this.there = (await knownAgents({ on: this.target.machine })).filter(a => a.installed);
       } catch {}
@@ -111,7 +114,7 @@ export default class RaNewMenu extends View {
       // A space is on one machine, so the local agent gets a space on this computer.
       ? run("space.new", { name: `${g.machine}:${leaf(g.cwd)}`, folder: home(), machine: "", argv: [RA, "-a", agent, g.machine, g.cwd] })
       : run("tab.new", { name: `${agent} → ${g.machine}`, space: space?.id, argv: [RA, "-a", agent, g.machine, g.cwd] });
-    if (!g.remoteSpace) {
+    if (!g.remoteSpace && this.targetKind === "hc") {
       out.push(this.row("ra-shell", svg("icons/shell.svg").size(14), `Terminal on ${g.machine}`,
         () => run("tab.new", { name: g.machine, space: space?.id, argv: ["hc", "run", "--on", g.machine, "--cwd", g.cwd, "--rm"] }), leaf(g.cwd)));
     }
