@@ -11,10 +11,12 @@ use serde_json::Value;
 use tungstenite::handshake::server::{ErrorResponse, Request as WsRequest, Response as WsResponse};
 use tungstenite::Message;
 
+use crate::brain::BrainManager;
 use crate::executor::LocalExecutor;
 use crate::machines::format_ra_uri;
 use crate::mcp::{Config, Server, Share};
 use crate::serve::{self, Tunnel};
+use crate::tenant::{self, User};
 use crate::transport::Router;
 use crate::wire;
 
@@ -90,32 +92,42 @@ fn reject_ws(status: u16, msg: &str) -> ErrorResponse {
         .unwrap()
 }
 
-fn handle_ws(stream: TcpStream, exec: Arc<LocalExecutor>, expected_token: Option<String>) {
+fn handle_ws(
+    stream: TcpStream,
+    exec: Arc<LocalExecutor>,
+    brain: Arc<BrainManager>,
+    expected_token: Option<String>,
+) {
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_nodelay(true);
+    let mut authed_user: Option<User> = None;
     let mut ws = match tungstenite::accept_hdr(stream, |req: &WsRequest, resp: WsResponse| {
         let path = req.uri().path();
         if path != "/ws" {
             return Err(reject_ws(404, "not found"));
         }
-        if let Some(expected) = expected_token.as_deref() {
-            let valid = extract_ws_token(req).is_some_and(|got| serve::same(&got, expected));
-            if !valid {
-                return Err(reject_ws(401, "unauthorized"));
+        let tok = extract_ws_token(req);
+        match tenant::authenticate(tok.as_deref(), expected_token.as_deref()) {
+            Some(user) => {
+                authed_user = Some(user);
+                Ok(resp)
             }
+            None => Err(reject_ws(401, "unauthorized")),
         }
-        Ok(resp)
     }) {
         Ok(ws) => ws,
         Err(_) => return,
     };
+    let user = authed_user.unwrap_or_else(|| User::owner(None));
 
     let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(5)));
     let (tx, rx) = mpsc::channel::<String>();
+    let mut attached: Vec<String> = Vec::new();
 
     loop {
         while let Ok(frame) = rx.try_recv() {
             if ws.send(Message::Text(frame)).is_err() {
+                brain.detach_client(&attached);
                 return;
             }
         }
@@ -126,26 +138,45 @@ fn handle_ws(stream: TcpStream, exec: Arc<LocalExecutor>, expected_token: Option
                     continue;
                 }
                 let Ok(msg) = serde_json::from_str::<Value>(trimmed) else { continue };
-                let (exec, tx) = (exec.clone(), tx.clone());
-                std::thread::spawn(move || {
-                    if let Some(reply) = wire::handle_frame(&exec, &msg) {
-                        let _ = tx.send(reply.to_string());
+                let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
+                if kind == "req" {
+                    let id = msg.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    if !user.allow_host_exec && method != "ping" {
+                        let _ = tx.send(wire::encode_err(
+                            id,
+                            "forbidden: member users cannot run direct host commands; use --brain mode",
+                        ).to_string());
+                        continue;
                     }
-                });
+                    let (exec, tx) = (exec.clone(), tx.clone());
+                    std::thread::spawn(move || {
+                        if let Some(reply) = wire::handle_frame(&exec, &msg) {
+                            let _ = tx.send(reply.to_string());
+                        }
+                    });
+                } else if kind.starts_with("brain_") || kind == "rev_res" {
+                    brain.handle_client_frame(&user, &msg, &tx, &mut attached);
+                }
             }
             Ok(Message::Ping(payload)) => {
                 if ws.send(Message::Pong(payload)).is_err() {
+                    brain.detach_client(&attached);
                     return;
                 }
             }
             Ok(Message::Close(_)) => {
                 let _ = ws.close(None);
+                brain.detach_client(&attached);
                 return;
             }
             Ok(_) => {}
             Err(tungstenite::Error::Io(e))
                 if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(_) => return,
+            Err(_) => {
+                brain.detach_client(&attached);
+                return;
+            }
         }
     }
 }
@@ -169,6 +200,7 @@ fn splice_http(mut client: TcpStream, internal_port: u16) {
 
 pub fn run(opts: Options) -> Result<(), String> {
     let exec = Arc::new(LocalExecutor::new());
+    let brain = Arc::new(BrainManager::new());
     let router = Arc::new(Router::with_local(exec.clone()));
     let share = Share { also: opts.allow_machines.clone(), worker: opts.worker };
     let cfg = Config {
@@ -188,7 +220,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         reset: opts.reset,
         bearer_token: opts.token.clone(),
     };
-    let internal_port = serve::spawn_http(&serve_opts, server)?;
+    let internal_port = serve::spawn_http(&serve_opts, server, Some(brain.clone()))?;
 
     let listener = TcpListener::bind(("127.0.0.1", opts.port))
         .map_err(|e| format!("cannot listen on 127.0.0.1:{}: {e}", opts.port))?;
@@ -207,15 +239,22 @@ pub fn run(opts: Options) -> Result<(), String> {
     println!("  connect  {ra_uri}");
     println!("  add      ra add {} {:?}", opts.name, ra_uri);
     println!("  mcp URL  {origin}/mcp");
+    println!("  admin    {origin}/admin/api/status");
+    let users = tenant::load_users().len();
+    let accounts = tenant::load_accounts().len();
+    if users > 0 || accounts > 0 {
+        println!("  tenants  {users} users, {accounts} pool accounts");
+    }
     if opts.oauth {
         println!("  passcode {}", opts.passcode.trim().to_lowercase());
-    } else if opts.token.is_none() {
+    } else if opts.token.is_none() && users == 0 {
         println!("  auth     none: anyone with the URL can run commands here");
     }
     let _ = io::stdout().flush();
 
     for stream in listener.incoming().flatten() {
         let exec = exec.clone();
+        let brain = brain.clone();
         let token = opts.token.clone();
         std::thread::spawn(move || {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -225,7 +264,7 @@ pub fn run(opts: Options) -> Result<(), String> {
                 return;
             }
             if is_ws_upgrade(&peek_buf[..n]) {
-                handle_ws(stream, exec, token);
+                handle_ws(stream, exec, brain, token);
             } else {
                 splice_http(stream, internal_port);
             }

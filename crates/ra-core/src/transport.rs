@@ -423,6 +423,83 @@ pub fn spawn_via(command: &[String]) -> Result<StdioTransport, String> {
     StdioTransport::spawn("via", prog, rest)
 }
 
+// -------------------------------------------------------- ReverseTcpTransport
+
+/// Loopback NDJSON transport used by `ra mcp --reverse <host:port>` inside a
+/// remote Brain session to tunnel tool calls back to the user's Hand over WS.
+pub struct ReverseTcpTransport {
+    next_id: AtomicU64,
+    writer: Mutex<TcpStream>,
+    pending: PendingMap,
+}
+
+impl ReverseTcpTransport {
+    pub fn connect(addr: &str, token: &str) -> Result<Self, String> {
+        let mut stream = TcpStream::connect(addr)
+            .map_err(|e| format!("cannot connect to reverse bridge {addr}: {e}"))?;
+        let _ = stream.set_nodelay(true);
+        let auth = json!({ "type": "auth", "token": token });
+        writeln!(stream, "{auth}").and_then(|_| stream.flush())
+            .map_err(|e| format!("reverse bridge auth failed: {e}"))?;
+        let reader_stream = stream.try_clone()
+            .map_err(|e| format!("reverse bridge clone failed: {e}"))?;
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let reader_pending = pending.clone();
+
+        std::thread::spawn(move || {
+            let reader = BufReader::new(reader_stream);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let trimmed = line.trim();
+                if trimmed.is_empty() { continue; }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else { continue };
+                if msg.get("type").and_then(Value::as_str) != Some("res") { continue; }
+                let Some(id) = msg.get("id").and_then(Value::as_u64) else { continue };
+                let outcome = if msg.get("ok").and_then(Value::as_bool) == Some(true) {
+                    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                } else {
+                    Err(msg.get("error").and_then(Value::as_str).unwrap_or("reverse tool error").to_string())
+                };
+                if let Some(tx) = reader_pending.lock().unwrap().remove(&id) {
+                    let _ = tx.send(outcome);
+                }
+            }
+            let mut map = reader_pending.lock().unwrap();
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err("reverse bridge disconnected".into()));
+            }
+        });
+
+        Ok(Self {
+            next_id: AtomicU64::new(1),
+            writer: Mutex::new(stream),
+            pending,
+        })
+    }
+}
+
+impl Transport for ReverseTcpTransport {
+    fn call(&self, method: &str, params: Value, timeout_secs: u64) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = crate::wire::encode_req(id, method, params);
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        {
+            let mut w = self.writer.lock().unwrap();
+            if let Err(e) = writeln!(w, "{req}").and_then(|_| w.flush()) {
+                self.pending.lock().unwrap().remove(&id);
+                return Err(format!("reverse bridge write failed: {e}"));
+            }
+        }
+        rx.recv_timeout(Duration::from_secs(timeout_secs.max(1)))
+            .map_err(|_| format!("reverse tool call timed out after {}s", timeout_secs.max(1)))?
+    }
+
+    fn kind(&self) -> &'static str {
+        "reverse"
+    }
+}
+
 // --------------------------------------------------------------- HcTransport
 
 /// Optional compatibility transport targeting a machine managed by `hc`.
@@ -867,22 +944,23 @@ impl Router {
     }
 
     pub fn transport(&self, machine: &str) -> Result<Arc<dyn Transport>, String> {
-        if is_local(machine) {
-            return Ok(self.local.clone());
-        }
-        if let Some(existing) = self.remotes.lock().unwrap().get(machine).cloned() {
+        let key = if machine.is_empty() { "local" } else { machine };
+        if let Some(existing) = self.remotes.lock().unwrap().get(key).cloned() {
             return Ok(existing);
         }
-        let created: Arc<dyn Transport> = if machines::is_uri(machine) {
-            let (_, spec) = machines::parse_uri(machine)?;
+        if is_local(key) {
+            return Ok(self.local.clone());
+        }
+        let created: Arc<dyn Transport> = if machines::is_uri(key) {
+            let (_, spec) = machines::parse_uri(key)?;
             from_spec(&spec)?
-        } else if let Some(entry) = machines::get(machine) {
+        } else if let Some(entry) = machines::get(key) {
             from_spec(&entry.spec)?
         } else {
-            Arc::new(HcTransport::new(machine))
+            Arc::new(HcTransport::new(key))
         };
         let mut map = self.remotes.lock().unwrap();
-        Ok(map.entry(machine.to_string()).or_insert(created).clone())
+        Ok(map.entry(key.to_string()).or_insert(created).clone())
     }
 
     pub fn call(&self, machine: &str, method: &str, params: Value, timeout_secs: u64) -> Result<Value, String> {

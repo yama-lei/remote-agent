@@ -2,12 +2,17 @@
 
 mod picker;
 
-use std::io::{IsTerminal, Write};
+use std::collections::HashMap;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use ra_core::agents::{self, Session};
+use ra_core::brain::{self, ClientInput, RemoteBrainLaunch};
+use ra_core::tenant::{self, CredentialKind, NewUserOpts, Role};
+use ra_core::transport::{ReverseTcpTransport, Router};
 use ra_core::{hc, host, machines, mcp, project, remote, serve, sh_join, sh_quote, sync, transport, wire, VERSION};
 use serde_json::{json, Value};
 
@@ -23,6 +28,9 @@ ra: run a coding agent on this computer with its hands on an hc machine.
 Options, before the machine:
     -a, --agent <name>          claude | codex | pi | opencode | agy
                                 (default: the project's last, else $RA_AGENT, else claude)
+    --brain <machine|uri>       run the agent on a remote Brain host (reverse / 3-way mode)
+    --account <id>              select a specific pool account (admin only, with --brain)
+    --stdio                     use raw stdio instead of a PTY (with --brain)
     -c, --continue              continue the project's last conversation
     -r, --resume                choose from the agent's list of this project's conversations
     -n, --dry-run               print the command instead of running it
@@ -36,15 +44,19 @@ Commands:
     ra rm-host <name>           remove a saved machine
     ra rm <machine> [dir]       forget a recent project (or all of a machine's)
     ra dirs <machine> [dir]     the folders inside dir, as JSON (used by pickers)
+    ra exec <machine> [--cwd d] <cmd>   run a shell command on any machine
     ra init <machine> <dir>     only make the project's local folder; prints its path
     ra sync [<machine> <dir>]   copy the project's skills and instructions again
                                 (without arguments: the project of the current folder)
     ra check [-a agent] <machine> <dir>
                                 would the agent start without asking to trust the folder? (exit 0/1)
     ra doctor                   check ra, agents, saved hosts, and optional hc machines
-    ra host [<dir>]             expose this machine over WSS + HTTP MCP (no SSH needed)
-                                (--name, --tunnel quick|none|<name>, --hostname, --port,
-                                 --token, --no-auth, --oauth, --allow-machine, --worker, --reset)
+    ra host [<dir>]             expose this machine over WSS + HTTP MCP + Admin API
+    ra host user <add|ls|rm|rotate>         manage multi-tenant Brain users & quotas
+    ra host account <add|login|status|ls|rm|enable|disable>
+                                            manage OAuth / API-key credential pool
+    ra host usage [--user u] [--account a] [--days n] [--json]
+                                            inspect per-user & per-account usage
     ra mcp --machine <m> --cwd <dir> --agent <a>
                                 the MCP server the agents talk to (stdio)
     ra node --stdio             speak the ra wire protocol over stdin/stdout
@@ -303,6 +315,8 @@ fn cmd_doctor() -> ! {
 
 fn cmd_mcp(args: &[String]) {
     let mut cfg = mcp::Config { machine: "local".into(), agent: "claude".into(), ..Default::default() };
+    let mut reverse_addr: Option<String> = None;
+    let mut reverse_token: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let (key, inline) = match a.split_once('=') {
@@ -315,10 +329,71 @@ fn cmd_mcp(args: &[String]) {
             "--machine" => cfg.machine = value(),
             "--cwd" => cfg.cwd = value(),
             "--agent" => cfg.agent = value(),
+            "--reverse" => reverse_addr = Some(value()),
+            "--reverse-token" => reverse_token = Some(value()),
             other => die(format!("ra mcp: unknown option {other}")),
         }
     }
-    mcp::serve(cfg);
+    if let Some(addr) = reverse_addr {
+        let tok = reverse_token.unwrap_or_default();
+        let tr = Arc::new(or_die(ReverseTcpTransport::connect(&addr, &tok)));
+        let router = Arc::new(Router::new());
+        // Bind BOTH the target hand name AND "local" to the reverse bridge so
+        // remote Brain sessions can never escape onto the VPS host filesystem.
+        router.register("local", tr.clone());
+        router.register(cfg.machine.clone(), tr);
+        mcp::serve_with_router(cfg, router);
+    } else {
+        mcp::serve(cfg);
+    }
+}
+
+fn cmd_exec(args: &[String]) -> ! {
+    let usage = "usage: ra exec <machine> [--cwd <dir>] [--timeout <sec>] [--] <command...>";
+    if args.is_empty() {
+        die(usage);
+    }
+    let machine = &args[0];
+    let (mut cwd, mut timeout) = (None::<String>, 120u64);
+    let mut cmd_parts: Vec<String> = vec![];
+    let mut rest = false;
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        if rest {
+            cmd_parts.push(a.clone());
+            continue;
+        }
+        match a.as_str() {
+            "--" => rest = true,
+            "--cwd" => cwd = Some(it.next().cloned().unwrap_or_else(|| die(usage))),
+            "--timeout" => timeout = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die(usage)),
+            _ if cmd_parts.is_empty() && a.starts_with("--cwd=") => cwd = Some(a["--cwd=".len()..].into()),
+            _ if cmd_parts.is_empty() && a.starts_with("--timeout=") => {
+                timeout = a["--timeout=".len()..].parse().unwrap_or_else(|_| die(usage));
+            }
+            _ => {
+                rest = true;
+                cmd_parts.push(a.clone());
+            }
+        }
+    }
+    if cmd_parts.is_empty() {
+        die(usage);
+    }
+    ensure_hc_for(machine);
+    let command = if cmd_parts.len() == 1 { cmd_parts[0].clone() } else { sh_join(&cmd_parts) };
+    let tr = or_die(transport::one_shot(machine));
+    let r = or_die(tr.call("exec", json!({
+        "command": command,
+        "cwd": cwd,
+        "timeout": timeout,
+        "login": true,
+    }), timeout + 30));
+    let _ = std::io::stdout().write_all(&hc::b64_bytes(&r, "stdout"));
+    let _ = std::io::stderr().write_all(&hc::b64_bytes(&r, "stderr"));
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    exit(r.get("code").and_then(Value::as_i64).unwrap_or(0) as i32);
 }
 
 const SERVE_USAGE: &str = "usage: ra serve [<machine> [<dir>]] [--tunnel quick|none|<name>] [--hostname <host>] \
@@ -383,7 +458,231 @@ const HOST_USAGE: &str = "usage: ra host [<dir>] [--name <name>] [--tunnel quick
 [--hostname <host>] [--port <n>] [--token <token>] [--no-auth] [--oauth] [--allow-machine <m>]... \
 [--worker [-a agent]] [--reset]";
 
+fn cmd_host_user(args: &[String]) {
+    let usage = "usage: ra host user <add <id> [--admin] [--allow-host-exec] [--agent <a>]... \
+                 [--max-concurrent <n>] [--daily-usd <n>] [--monthly-usd <n>] [--daily-tokens <n>] \
+                 [--origin <url>] | ls [--json] | rm <id> | rotate <id> [--origin <url>]>";
+    match args.first().map(String::as_str) {
+        Some("ls") => {
+            let as_json = args.iter().any(|a| a == "--json");
+            let users = tenant::load_users();
+            if as_json {
+                let list: Vec<Value> = users.iter().map(tenant::User::to_public_json).collect();
+                return println!("{}", Value::Array(list));
+            }
+            for u in users {
+                let lim = u.daily_limit_usd.map(|d| format!("${d:.2}/d")).unwrap_or_else(|| "-".into());
+                println!("{}\t{}\tenabled={}\thost_exec={}\tlimit={lim}",
+                         u.id, u.role.as_str(), u.enabled, u.allow_host_exec);
+            }
+        }
+        Some("add") => {
+            if args.len() < 2 { die(usage); }
+            let id = args[1].clone();
+            let (mut role, mut allow_host_exec, mut max_concurrent) = (Role::Member, None, 4u32);
+            let (mut daily_usd, mut monthly_usd, mut daily_tokens) = (None, None, None);
+            let mut allowed_agents = vec![];
+            let mut origin: Option<String> = None;
+            let mut it = args[2..].iter();
+            while let Some(a) = it.next() {
+                let mut val = || it.next().cloned().unwrap_or_else(|| die(usage));
+                match a.as_str() {
+                    "--admin" => role = Role::Admin,
+                    "--allow-host-exec" => allow_host_exec = Some(true),
+                    "--no-host-exec" => allow_host_exec = Some(false),
+                    "--agent" => allowed_agents.push(val()),
+                    "--max-concurrent" => max_concurrent = val().parse().unwrap_or_else(|_| die("--max-concurrent takes a number")),
+                    "--daily-usd" => daily_usd = Some(val().parse().unwrap_or_else(|_| die("--daily-usd takes a number"))),
+                    "--monthly-usd" => monthly_usd = Some(val().parse().unwrap_or_else(|_| die("--monthly-usd takes a number"))),
+                    "--daily-tokens" => daily_tokens = Some(val().parse().unwrap_or_else(|_| die("--daily-tokens takes a number"))),
+                    "--origin" => origin = Some(val()),
+                    other => die(format!("ra host user add: unknown option {other}\n{usage}")),
+                }
+            }
+            let (user, tok) = or_die(tenant::create_user(NewUserOpts {
+                id, role, allow_host_exec, allowed_agents, max_concurrent,
+                daily_limit_usd: daily_usd, monthly_limit_usd: monthly_usd, daily_limit_tokens: daily_tokens,
+            }));
+            println!("created user {} ({})", user.id, user.role.as_str());
+            println!("  token    {tok}");
+            if let Some(orig) = origin {
+                let uri = machines::format_ra_uri(&user.id, &orig, Some(&tok), None);
+                println!("  connect  {uri}");
+                println!("  add      ra add {} {:?}", user.id, uri);
+            }
+        }
+        Some("rotate") => {
+            if args.len() < 2 { die(usage); }
+            let id = &args[1];
+            let origin = args.windows(2).find(|w| w[0] == "--origin").map(|w| w[1].clone());
+            let tok = or_die(tenant::rotate_user_token(id));
+            println!("rotated token for {id}");
+            println!("  token    {tok}");
+            if let Some(orig) = origin {
+                println!("  connect  {}", machines::format_ra_uri(id, &orig, Some(&tok), None));
+            }
+        }
+        Some("rm") => {
+            if args.len() != 2 { die(usage); }
+            if !or_die(tenant::delete_user(&args[1])) {
+                die(format!("no user {:?}", args[1]));
+            }
+            println!("removed user {}", args[1]);
+        }
+        _ => die(usage),
+    }
+}
+
+fn cmd_host_account(args: &[String]) {
+    let usage = "usage: ra host account <add <agent> <id> [--oauth | --api-key <key>] [--env K=V]... [--weight <n>] \
+                 | login <agent> <id> [-- <args>] | status <id> | ls [--json] | rm <id> | enable <id> | disable <id>>";
+    match args.first().map(String::as_str) {
+        Some("ls") => {
+            let as_json = args.iter().any(|a| a == "--json");
+            let list = tenant::load_accounts();
+            if as_json {
+                let out: Vec<Value> = list.iter().map(tenant::Account::to_public_json).collect();
+                return println!("{}", Value::Array(out));
+            }
+            for a in list {
+                let p = a.to_public_json();
+                println!("{}\t{}\t{}\tcreds={}\tenabled={}\tweight={}",
+                         a.id, a.agent, a.kind.as_str(), p["has_credentials"], a.enabled, a.weight);
+            }
+        }
+        Some("add") => {
+            if args.len() < 3 { die(usage); }
+            let (agent, id) = (args[1].as_str(), args[2].as_str());
+            if agent != "*" && !agents::known(agent) {
+                die(format!("unknown agent {agent:?}; choose from {} or *", agents::ALL.join(", ")));
+            }
+            let mut kind = CredentialKind::OAuthProfile;
+            let mut env: HashMap<String, String> = HashMap::new();
+            let mut weight = 1u32;
+            let mut it = args[3..].iter();
+            while let Some(a) = it.next() {
+                let mut val = || it.next().cloned().unwrap_or_else(|| die(usage));
+                match a.as_str() {
+                    "--oauth" => kind = CredentialKind::OAuthProfile,
+                    "--api-key" => {
+                        kind = CredentialKind::ApiKey;
+                        env.insert(tenant::default_api_key_var(agent).into(), val());
+                    }
+                    "--env" => {
+                        let kv = val();
+                        let (k, v) = kv.split_once('=').unwrap_or_else(|| die("--env expects KEY=VALUE"));
+                        env.insert(k.to_string(), v.to_string());
+                        if k.ends_with("_API_KEY") || k.ends_with("_TOKEN") {
+                            kind = CredentialKind::ApiKey;
+                        }
+                    }
+                    "--weight" => weight = val().parse().unwrap_or_else(|_| die("--weight takes a number")),
+                    other => die(format!("ra host account add: unknown option {other}\n{usage}")),
+                }
+            }
+            let acct = or_die(tenant::add_account(id, agent, kind, env, weight));
+            println!("added account {} ({}, {})", acct.id, acct.agent, acct.kind.as_str());
+            if acct.kind == CredentialKind::OAuthProfile {
+                println!("  run `ra host account login {} {}` to sign in", acct.agent, acct.id);
+            }
+        }
+        Some("login") => {
+            if args.len() < 3 { die(usage); }
+            let (agent, id) = (args[1].as_str(), args[2].as_str());
+            let extra: Vec<String> = args[3..].iter().skip_while(|a| *a == "--").cloned().collect();
+            let accounts = tenant::load_accounts();
+            if !accounts.iter().any(|a| a.id == id) {
+                let _ = or_die(tenant::add_account(id, agent, CredentialKind::OAuthProfile, HashMap::new(), 1));
+            }
+            let dir = tenant::account_dir(id);
+            let _ = std::fs::create_dir_all(&dir);
+            let env = tenant::profile_env(agent, &dir, None);
+            let argv = or_die(tenant::login_command(agent, &extra));
+            let prog = agents::which(&argv[0]).unwrap_or_else(|| PathBuf::from(&argv[0]));
+            let status = Command::new(prog).args(&argv[1..]).envs(&env).status()
+                .unwrap_or_else(|e| die(format!("cannot run {}: {e}", argv[0])));
+            exit(status.code().unwrap_or(1));
+        }
+        Some("status") => {
+            if args.len() != 2 { die(usage); }
+            let acct = tenant::load_accounts().into_iter().find(|a| a.id == args[1])
+                .unwrap_or_else(|| die(format!("no account {:?}", args[1])));
+            if acct.kind == CredentialKind::ApiKey {
+                return println!("{}", acct.to_public_json());
+            }
+            let Some(argv) = tenant::status_command(&acct.agent) else {
+                return println!("{}", acct.to_public_json());
+            };
+            let env = tenant::profile_env(&acct.agent, &tenant::account_dir(&acct.id), None);
+            let prog = agents::which(&argv[0]).unwrap_or_else(|| PathBuf::from(&argv[0]));
+            let status = Command::new(prog).args(&argv[1..]).envs(&env).status()
+                .unwrap_or_else(|e| die(format!("cannot run {}: {e}", argv[0])));
+            exit(status.code().unwrap_or(1));
+        }
+        Some("enable") | Some("disable") => {
+            if args.len() != 2 { die(usage); }
+            let enable = args[0] == "enable";
+            let acct = or_die(tenant::update_account(&args[1], &json!({ "enabled": enable, "cooldown_until": 0 })));
+            println!("{} account {}", if enable { "enabled" } else { "disabled" }, acct.id);
+        }
+        Some("rm") => {
+            if args.len() != 2 { die(usage); }
+            if !or_die(tenant::delete_account(&args[1])) {
+                die(format!("no account {:?}", args[1]));
+            }
+            println!("removed account {}", args[1]);
+        }
+        _ => die(usage),
+    }
+}
+
+fn cmd_host_usage(args: &[String]) {
+    let (mut user, mut account, mut days, mut as_json) = (None, None, 30u64, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--user" => user = it.next().cloned(),
+            "--account" => account = it.next().cloned(),
+            "--days" => days = it.next().and_then(|s| s.parse().ok()).unwrap_or(30),
+            "--json" => as_json = true,
+            other => die(format!("ra host usage: unknown option {other}")),
+        }
+    }
+    let since = if days == 0 { 0 } else { project::now().saturating_sub(days * 86_400) };
+    let summary = tenant::summarize_usage(&tenant::load_usage(since), user.as_deref(), account.as_deref());
+    if as_json {
+        return println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    }
+    let tot = &summary["total"];
+    println!("Usage (last {days}d): {} sessions, {} turns, {} tokens, ${:.4}",
+             tot["sessions"], tot["turns"], tot["total_tokens"], tot["cost_usd"].as_f64().unwrap_or(0.0));
+    if let Some(map) = summary["by_user"].as_object() {
+        if !map.is_empty() {
+            println!("\nBy user:");
+            for (u, b) in map {
+                println!("  {u:<16} sessions={:<4} tokens={:<10} cost=${:.4}",
+                         b["sessions"], b["total_tokens"], b["cost_usd"].as_f64().unwrap_or(0.0));
+            }
+        }
+    }
+    if let Some(map) = summary["by_account"].as_object() {
+        if !map.is_empty() {
+            println!("\nBy account:");
+            for (a, b) in map {
+                println!("  {a:<16} sessions={:<4} tokens={:<10} cost=${:.4}",
+                         b["sessions"], b["total_tokens"], b["cost_usd"].as_f64().unwrap_or(0.0));
+            }
+        }
+    }
+}
+
 fn cmd_host(args: &[String]) {
+    match args.first().map(String::as_str) {
+        Some("user") => return cmd_host_user(&args[1..]),
+        Some("account") => return cmd_host_account(&args[1..]),
+        Some("usage") => return cmd_host_usage(&args[1..]),
+        _ => {}
+    }
     use ra_core::serve::Tunnel;
     let (mut tunnel, mut hostname, mut port) = ("quick".to_string(), None, 8765u16);
     let (mut name, mut token, mut no_auth, mut oauth, mut reset) = (host::default_name(), None, false, false, false);
@@ -596,6 +895,9 @@ fn main() {
     if argv.first().map(String::as_str) == Some("mcp") {
         return cmd_mcp(&argv[1..]);
     }
+    if argv.first().map(String::as_str) == Some("exec") {
+        cmd_exec(&argv[1..]);
+    }
     if argv.first().map(String::as_str) == Some("node") {
         if argv.len() == 1 || argv.get(1).map(String::as_str) == Some("--stdio") {
             return wire::serve_stdio();
@@ -619,7 +921,8 @@ fn main() {
         }
         None => vec![],
     };
-    let (mut agent, mut cont, mut resume, mut dry, mut as_json) = (None, false, false, false, false);
+    let (mut agent, mut brain, mut account_id, mut stdio_mode) = (None, None, None, false);
+    let (mut cont, mut resume, mut dry, mut as_json) = (false, false, false, false);
     let mut args: Vec<String> = vec![];
     let mut it = argv.into_iter();
     while let Some(a) = it.next() {
@@ -627,11 +930,16 @@ fn main() {
             "-h" | "--help" => return println!("{HELP}"),
             "-V" | "--version" => return println!("ra {VERSION}"),
             "-a" | "--agent" => agent = Some(it.next().unwrap_or_else(|| die(USAGE))),
+            "--brain" => brain = Some(it.next().unwrap_or_else(|| die(USAGE))),
+            "--account" => account_id = Some(it.next().unwrap_or_else(|| die(USAGE))),
+            "--stdio" => stdio_mode = true,
             "-c" | "--continue" => cont = true,
             "-r" | "--resume" => resume = true,
             "-n" | "--dry-run" => dry = true,
             "--json" => as_json = true,
             _ if a.starts_with("--agent=") => agent = Some(a["--agent=".len()..].to_string()),
+            _ if a.starts_with("--brain=") => brain = Some(a["--brain=".len()..].to_string()),
+            _ if a.starts_with("--account=") => account_id = Some(a["--account=".len()..].to_string()),
             _ if a.starts_with('-') && a != "-" => die(format!("unknown option {a}\n{USAGE}")),
             _ => args.push(a),
         }
@@ -702,6 +1010,99 @@ fn main() {
             return println!("{}", shadow.display());
         }
         _ => {}
+    }
+
+    if let Some(brain_target) = brain {
+        let hand = args.first().cloned().unwrap_or_else(|| "local".into());
+        let dir = args.get(1).cloned().unwrap_or_else(|| {
+            if hand == "local" {
+                std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| "~".into())
+            } else {
+                "~".into()
+            }
+        });
+        let task = args.get(2).cloned();
+        check_machine(&hand);
+        let hand_cwd = or_die(remote::resolve_dir(&hand, &dir));
+        let chosen_agent = agent.or_else(default_agent).unwrap_or_else(|| "claude".into());
+        let session_str = match flag_session.unwrap_or(Session::New) {
+            Session::New => "new",
+            Session::Continue => "continue",
+            Session::Resume => "resume",
+        };
+        let is_tty = !stdio_mode && terminal();
+        let mode = if is_tty { "tui" } else { "stdio" };
+        let (cols, rows) = if is_tty { crossterm::terminal::size().unwrap_or((120, 40)) } else { (120, 40) };
+
+        // Read project instructions from Hand to inject into Brain's isolated workspace.
+        let texts: Vec<Option<String>> = transport::one_shot(&hand)
+            .and_then(|t| t.call("sync_pack", json!({ "cwd": hand_cwd }), 30))
+            .ok()
+            .and_then(|p| p.get("instructions").and_then(Value::as_array).cloned())
+            .map(|arr| arr.into_iter().map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let context_md = sync::context_md(&hand, &hand_cwd, &texts);
+
+        let (in_tx, in_rx) = mpsc::channel::<ClientInput>();
+        let tx_read = in_tx.clone();
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx_read.send(ClientInput::Eof);
+                        break;
+                    }
+                    Ok(n) => {
+                        if tx_read.send(ClientInput::Data(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        if is_tty {
+            let tx_sz = in_tx.clone();
+            std::thread::spawn(move || {
+                let mut last = (cols, rows);
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if let Ok(cur) = crossterm::terminal::size() {
+                        if cur != last {
+                            last = cur;
+                            if tx_sz.send(ClientInput::Resize(cur.0, cur.1)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            let _ = crossterm::terminal::enable_raw_mode();
+        }
+        let launch = RemoteBrainLaunch {
+            brain: brain_target,
+            hand,
+            hand_cwd,
+            agent: chosen_agent,
+            mode: mode.into(),
+            session: session_str.into(),
+            task,
+            extra,
+            account_id,
+            cols,
+            rows,
+            context_md,
+        };
+        let res = brain::run_remote_session(launch, Arc::new(Router::new()), in_rx, std::io::stdout());
+        if is_tty {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+        match res {
+            Ok((code, _usage)) => exit(code),
+            Err(e) => die(e),
+        }
     }
 
     let default = default_agent();

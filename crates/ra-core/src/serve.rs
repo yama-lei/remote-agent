@@ -19,8 +19,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tiny_http::{Header, Method, Request, Response};
 
+use crate::brain::BrainManager;
+use crate::machines::format_ra_uri;
 use crate::mcp::{self, Server};
 use crate::project;
+use crate::tenant::{self, CredentialKind, NewUserOpts, Role};
 
 const ACCESS_TTL: u64 = 3600;
 const REFRESH_TTL: u64 = 30 * 24 * 3600;
@@ -269,6 +272,7 @@ struct Http {
     passcode: String,
     bearer_token: Option<String>,
     place: String,
+    brain: Option<Arc<BrainManager>>,
 }
 
 type Reply = Response<std::io::Cursor<Vec<u8>>>;
@@ -409,8 +413,11 @@ impl Http {
                     }))
                 }
             }
+            (method, p) if p.starts_with("/admin/api/") => {
+                self.admin_api(method.clone(), p.to_string(), query.to_string(), &mut req, &base)
+            }
             (Method::Post, "/mcp") => {
-                if let Some(r) = self.unauthorized(&req, &base) {
+                if let Some(r) = self.unauthorized_for_mcp(&req, &base) {
                     r
                 } else {
                     return self.mcp(req);
@@ -422,17 +429,30 @@ impl Http {
         let _ = req.respond(with_cors(reply));
     }
 
-    /// A 401 for a request without a valid access token.
-    fn unauthorized(&self, req: &Request, base: &str) -> Option<Reply> {
-        if !self.auth && self.bearer_token.is_none() {
-            return None;
-        }
-        let token = get_header(req, "Authorization").and_then(|h| {
+    fn bearer_of(req: &Request) -> Option<String> {
+        get_header(req, "Authorization").and_then(|h| {
             let (scheme, token) = h.trim().split_once(' ')?;
             scheme.eq_ignore_ascii_case("bearer").then(|| token.trim().to_string())
-        });
-        let valid = token.is_some_and(|t| {
-            if self.bearer_token.as_deref().is_some_and(|expected| same(&t, expected)) {
+        })
+    }
+
+    fn challenge_401(&self, req: &Request, base: &str) -> Reply {
+        let challenge = format!(
+            "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\", scope=\"{}\"{}",
+            SCOPES.join(" "), if get_header(req, "Authorization").is_some() { ", error=\"invalid_token\"" } else { "" });
+        json_reply(401, &json!({ "error": "invalid_token", "error_description": "sign in to use this server" }))
+            .with_header(header("WWW-Authenticate", &challenge))
+    }
+
+    /// A 401 for a request without a valid access token.
+    fn unauthorized(&self, req: &Request, base: &str) -> Option<Reply> {
+        let has_users = !tenant::load_users().is_empty();
+        if !self.auth && self.bearer_token.is_none() && !has_users {
+            return None;
+        }
+        let token = Self::bearer_of(req);
+        let valid = token.as_deref().is_some_and(|t| {
+            if tenant::authenticate(Some(t), self.bearer_token.as_deref()).is_some() {
                 return true;
             }
             if !self.auth {
@@ -440,16 +460,181 @@ impl Http {
             }
             let mut st = self.state.lock().unwrap();
             st.expire();
-            st.access.contains_key(&sha256_b64(&t))
+            st.access.contains_key(&sha256_b64(t))
         });
         if valid {
             return None;
         }
-        let challenge = format!(
-            "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\", scope=\"{}\"{}",
-            SCOPES.join(" "), if get_header(req, "Authorization").is_some() { ", error=\"invalid_token\"" } else { "" });
-        Some(json_reply(401, &json!({ "error": "invalid_token", "error_description": "sign in to use this server" }))
-            .with_header(header("WWW-Authenticate", &challenge)))
+        Some(self.challenge_401(req, base))
+    }
+
+    /// Like `unauthorized`, additionally enforcing `allow_host_exec` for tenant users on `/mcp`.
+    fn unauthorized_for_mcp(&self, req: &Request, base: &str) -> Option<Reply> {
+        let has_users = !tenant::load_users().is_empty();
+        if !self.auth && self.bearer_token.is_none() && !has_users {
+            return None;
+        }
+        let token = Self::bearer_of(req);
+        if let Some(t) = token.as_deref() {
+            if let Some(user) = tenant::authenticate(Some(t), self.bearer_token.as_deref()) {
+                return if user.allow_host_exec {
+                    None
+                } else {
+                    Some(json_reply(403, &json!({ "error": "forbidden", "error_description": "user does not have direct host MCP access" })))
+                };
+            }
+            if self.auth {
+                let mut st = self.state.lock().unwrap();
+                st.expire();
+                if st.access.contains_key(&sha256_b64(t)) {
+                    return None;
+                }
+            }
+        }
+        Some(self.challenge_401(req, base))
+    }
+
+    fn admin_api(&self, method: Method, path: String, query: String, req: &mut Request, base: &str) -> Reply {
+        let token = Self::bearer_of(req);
+        let Some(user) = tenant::authenticate(token.as_deref(), self.bearer_token.as_deref()) else {
+            return self.challenge_401(req, base);
+        };
+        if !user.is_admin() {
+            return json_reply(403, &json!({ "error": "admin role required" }));
+        }
+        let sub = path.strip_prefix("/admin/api").unwrap_or("");
+        let parse_json = |req: &mut Request| -> Result<Value, Reply> {
+            let body = read_body(req)?;
+            serde_json::from_str::<Value>(&body)
+                .map_err(|_| json_reply(400, &json!({ "error": "invalid JSON body" })))
+        };
+        match (method, sub) {
+            (Method::Get, "/status") => {
+                let sessions = self.brain.as_ref().map(|b| b.list_sessions()).unwrap_or_default();
+                json_reply(200, &json!({
+                    "ok": true,
+                    "version": crate::VERSION,
+                    "users": tenant::load_users().len(),
+                    "accounts": tenant::load_accounts().len(),
+                    "active_sessions": sessions.iter().filter(|s| s["state"] == "running").count(),
+                    "agents": crate::agents::installed(),
+                }))
+            }
+            (Method::Get, "/users") => {
+                let list: Vec<Value> = tenant::load_users().iter().map(tenant::User::to_public_json).collect();
+                json_reply(200, &json!({ "users": list }))
+            }
+            (Method::Post, "/users") => {
+                let body = match parse_json(req) { Ok(v) => v, Err(r) => return r };
+                let id = body.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                let role = Role::from_str(body.get("role").and_then(Value::as_str).unwrap_or("member"));
+                let opts = NewUserOpts {
+                    id,
+                    role,
+                    allow_host_exec: body.get("allow_host_exec").and_then(Value::as_bool),
+                    allowed_agents: body.get("allowed_agents").and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default(),
+                    max_concurrent: body.get("max_concurrent").and_then(Value::as_u64).unwrap_or(4) as u32,
+                    daily_limit_usd: body.get("daily_limit_usd").and_then(Value::as_f64),
+                    monthly_limit_usd: body.get("monthly_limit_usd").and_then(Value::as_f64),
+                    daily_limit_tokens: body.get("daily_limit_tokens").and_then(Value::as_u64),
+                };
+                match tenant::create_user(opts) {
+                    Ok((u, tok)) => {
+                        let uri = format_ra_uri(&u.id, base, Some(&tok), None);
+                        json_reply(201, &json!({ "user": u.to_public_json(), "token": tok, "connect_uri": uri }))
+                    }
+                    Err(e) => json_reply(400, &json!({ "error": e })),
+                }
+            }
+            (Method::Patch, p) if p.starts_with("/users/") => {
+                let id = &p["/users/".len()..];
+                let body = match parse_json(req) { Ok(v) => v, Err(r) => return r };
+                match tenant::update_user(id, &body) {
+                    Ok(u) => json_reply(200, &json!({ "user": u.to_public_json() })),
+                    Err(e) => json_reply(404, &json!({ "error": e })),
+                }
+            }
+            (Method::Post, p) if p.starts_with("/users/") && p.ends_with("/rotate") => {
+                let id = &p["/users/".len()..p.len() - "/rotate".len()];
+                match tenant::rotate_user_token(id) {
+                    Ok(tok) => {
+                        let uri = format_ra_uri(id, base, Some(&tok), None);
+                        json_reply(200, &json!({ "id": id, "token": tok, "connect_uri": uri }))
+                    }
+                    Err(e) => json_reply(404, &json!({ "error": e })),
+                }
+            }
+            (Method::Delete, p) if p.starts_with("/users/") => {
+                let id = &p["/users/".len()..];
+                match tenant::delete_user(id) {
+                    Ok(true) => json_reply(200, &json!({ "deleted": id })),
+                    Ok(false) => json_reply(404, &json!({ "error": format!("no user {id:?}") })),
+                    Err(e) => json_reply(500, &json!({ "error": e })),
+                }
+            }
+            (Method::Get, "/accounts") => {
+                let list: Vec<Value> = tenant::load_accounts().iter().map(tenant::Account::to_public_json).collect();
+                json_reply(200, &json!({ "accounts": list }))
+            }
+            (Method::Post, "/accounts") => {
+                let body = match parse_json(req) { Ok(v) => v, Err(r) => return r };
+                let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+                let agent = body.get("agent").and_then(Value::as_str).unwrap_or("claude");
+                let kind = CredentialKind::from_str(body.get("kind").and_then(Value::as_str).unwrap_or("oauth"));
+                let weight = body.get("weight").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let mut env: HashMap<String, String> = body.get("env").and_then(Value::as_object)
+                    .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+                    .unwrap_or_default();
+                if let Some(key) = body.get("api_key").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    env.insert(tenant::default_api_key_var(agent).into(), key.to_string());
+                }
+                match tenant::add_account(id, agent, kind, env, weight) {
+                    Ok(a) => json_reply(201, &json!({ "account": a.to_public_json() })),
+                    Err(e) => json_reply(400, &json!({ "error": e })),
+                }
+            }
+            (Method::Patch, p) if p.starts_with("/accounts/") => {
+                let id = &p["/accounts/".len()..];
+                let body = match parse_json(req) { Ok(v) => v, Err(r) => return r };
+                match tenant::update_account(id, &body) {
+                    Ok(a) => json_reply(200, &json!({ "account": a.to_public_json() })),
+                    Err(e) => json_reply(404, &json!({ "error": e })),
+                }
+            }
+            (Method::Delete, p) if p.starts_with("/accounts/") => {
+                let id = &p["/accounts/".len()..];
+                match tenant::delete_account(id) {
+                    Ok(true) => json_reply(200, &json!({ "deleted": id })),
+                    Ok(false) => json_reply(404, &json!({ "error": format!("no account {id:?}") })),
+                    Err(e) => json_reply(500, &json!({ "error": e })),
+                }
+            }
+            (Method::Get, "/usage") => {
+                let q = parse_form(&query);
+                let days = q.get("days").and_then(|s| s.parse::<u64>().ok()).unwrap_or(30);
+                let since = if days == 0 { 0 } else { project::now().saturating_sub(days * 86_400) };
+                let recs = tenant::load_usage(since);
+                let fu = q.get("user").map(String::as_str).filter(|s| !s.is_empty());
+                let fa = q.get("account").map(String::as_str).filter(|s| !s.is_empty());
+                json_reply(200, &tenant::summarize_usage(&recs, fu, fa))
+            }
+            (Method::Get, "/sessions") => {
+                let list = self.brain.as_ref().map(|b| b.list_sessions()).unwrap_or_default();
+                json_reply(200, &json!({ "sessions": list }))
+            }
+            (Method::Delete, p) if p.starts_with("/sessions/") => {
+                let sid = &p["/sessions/".len()..];
+                let killed = self.brain.as_ref().is_some_and(|b| b.admin_kill(sid));
+                if killed {
+                    json_reply(200, &json!({ "killed": sid }))
+                } else {
+                    json_reply(404, &json!({ "error": format!("no session {sid:?}") }))
+                }
+            }
+            _ => json_reply(404, &json!({ "error": "unknown admin endpoint" })),
+        }
     }
 
     fn register(&self, body: &str) -> Reply {
@@ -755,8 +940,8 @@ pub(crate) fn start_tunnel(tunnel: &Tunnel, port: u16) -> Result<Option<String>,
 
 // ------------------------------------------------------------------- main
 
-/// Start the HTTP/OAuth/MCP server on an ephemeral loopback port in the background.
-pub(crate) fn spawn_http(opts: &Options, server: Arc<Server>) -> Result<u16, String> {
+/// Start the HTTP/OAuth/MCP/Admin server on an ephemeral loopback port in the background.
+pub(crate) fn spawn_http(opts: &Options, server: Arc<Server>, brain: Option<Arc<BrainManager>>) -> Result<u16, String> {
     let place = format!("{}:{}", opts.cfg.machine, if opts.cfg.cwd.is_empty() { "~" } else { &opts.cfg.cwd });
     let http = tiny_http::Server::http(("127.0.0.1", 0))
         .map_err(|e| format!("cannot start internal HTTP server: {e}"))?;
@@ -771,6 +956,7 @@ pub(crate) fn spawn_http(opts: &Options, server: Arc<Server>) -> Result<u16, Str
         passcode: opts.passcode.trim().to_lowercase(),
         bearer_token: opts.bearer_token.clone(),
         place,
+        brain,
     });
     std::thread::spawn(move || {
         for req in http.incoming_requests() {
@@ -796,6 +982,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         passcode: opts.passcode.trim().to_lowercase(),
         bearer_token: opts.bearer_token,
         place: place.clone(),
+        brain: None,
     });
     let origin = start_tunnel(&opts.tunnel, port)?.unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
     println!("ra serve: sharing {place}");

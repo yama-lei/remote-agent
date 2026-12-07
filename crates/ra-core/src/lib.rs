@@ -4,6 +4,7 @@
 //! by an MCP server whose every call becomes an `hc` command on another machine.
 
 pub mod agents;
+pub mod brain;
 pub mod executor;
 pub mod hc;
 pub mod host;
@@ -13,6 +14,7 @@ pub mod project;
 pub mod remote;
 pub mod serve;
 pub mod sync;
+pub mod tenant;
 pub mod transport;
 pub mod wire;
 

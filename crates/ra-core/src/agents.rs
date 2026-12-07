@@ -87,8 +87,14 @@ fn pretty(v: &Value) -> String {
 /// Write every agent's MCP settings into the project's local folder, so any of
 /// them can be started there. Codex has no file: it gets flags (see `command`).
 pub fn write_configs(shadow: &Path, machine: &str, cwd: &str) -> std::io::Result<()> {
+    write_configs_with(shadow, |agent| server_command(machine, cwd, agent))
+}
+
+/// Same as `write_configs`, using a custom MCP server command builder (e.g.
+/// reverse-bridge MCP inside a remote Brain session).
+pub fn write_configs_with<F: Fn(&str) -> Vec<String>>(shadow: &Path, make_cmd: F) -> std::io::Result<()> {
     let spec = |agent: &str| {
-        let c = server_command(machine, cwd, agent);
+        let c = make_cmd(agent);
         json!({ "command": c[0], "args": c[1..] })
     };
     write_file(&shadow.join("ra-mcp.json"), &pretty(&json!({ "mcpServers": { "remote": spec("claude") } })))?;
@@ -105,7 +111,7 @@ pub fn write_configs(shadow: &Path, machine: &str, cwd: &str) -> std::io::Result
     write_file(&shadow.join("opencode.json"), &pretty(&json!({
         "$schema": "https://opencode.ai/config.json",
         "mcp": { "servers": { "remote": {
-            "type": "local", "command": server_command(machine, cwd, "opencode"),
+            "type": "local", "command": make_cmd("opencode"),
             "codemode": false } } },  // plain tools, so the rules below apply to each call
         "permissions": rules,
     })))?;
@@ -141,6 +147,12 @@ pub fn toml(v: &Value) -> String {
 /// The command line that starts `agent` in the project's local folder.
 pub fn command(agent: &str, machine: &str, cwd: &str, shadow: &Path, task: Option<&str>,
                extra: &[String], session: Session) -> Result<Vec<String>, String> {
+    command_with_server(agent, server_command(machine, cwd, agent), shadow, task, extra, session)
+}
+
+/// Same as `command`, with an explicit MCP server argv (used by remote Brain sessions).
+pub fn command_with_server(agent: &str, server: Vec<String>, shadow: &Path, task: Option<&str>,
+                           extra: &[String], session: Session) -> Result<Vec<String>, String> {
     if session == Session::Resume && !can_resume(agent) {
         return Err(format!("{agent} cannot open its list of conversations from the command line; \
                             use -c for the last one, or pick one inside {agent}"));
@@ -180,7 +192,6 @@ pub fn command(agent: &str, machine: &str, cwd: &str, shadow: &Path, task: Optio
                 Session::Resume => cmd.push("resume".into()),
                 Session::New => {}
             }
-            let server = server_command(machine, cwd, agent);
             let mut cfg = vec![
                 format!("mcp_servers.remote.command={}", toml(&json!(server[0]))),
                 format!("mcp_servers.remote.args={}", toml(&json!(server[1..]))),

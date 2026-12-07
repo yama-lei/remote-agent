@@ -686,7 +686,12 @@ pub fn handle(server: &Server, msg: &Value) -> Option<Value> {
 
 /// Serve MCP on stdin/stdout until stdin closes. Tool calls run side by side.
 pub fn serve(cfg: Config) {
-    let server = Arc::new(Server::new(cfg));
+    serve_with_router(cfg, Arc::new(Router::new()));
+}
+
+/// Serve MCP on stdin/stdout using a custom `Router` (used by `--reverse` inside Brain sessions).
+pub fn serve_with_router(cfg: Config, router: Arc<Router>) {
+    let server = Arc::new(Server::with_router(cfg, router));
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let send = |out: &Mutex<std::io::Stdout>, msg: Value| {
         let mut out = out.lock().unwrap();
