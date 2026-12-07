@@ -9,6 +9,7 @@ use std::process::{exit, Command};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use ra_core::acp;
 use ra_core::agents::{self, Session};
 use ra_core::brain::{self, ClientInput, RemoteBrainLaunch};
 use ra_core::tenant::{self, CredentialKind, NewUserOpts, Role};
@@ -57,6 +58,9 @@ Commands:
                                             manage OAuth / API-key credential pool
     ra host usage [--user u] [--account a] [--days n] [--json]
                                             inspect per-user & per-account usage
+    ra acp [-a agent] [--brain b] [<hand> [<dir>]] [-- <args>]
+                                ACP proxy over stdio (Zed / acpc / paseo) with native
+                                diff rendering, path rewriting & unified permissions
     ra mcp --machine <m> --cwd <dir> --agent <a>
                                 the MCP server the agents talk to (stdio)
     ra node --stdio             speak the ra wire protocol over stdin/stdout
@@ -890,10 +894,90 @@ fn run_agent(cmd: &[String], dir: &Path) -> ! {
     }
 }
 
+const ACP_USAGE: &str = "usage: ra acp [-a agent] [--brain <machine|uri>] [--account <id>] [<hand> [<dir>]] [-- <extra>]";
+
+fn cmd_acp(args: &[String]) -> ! {
+    let mut args = args.to_vec();
+    let extra = match args.iter().position(|a| a == "--") {
+        Some(i) => {
+            let ex = args.split_off(i + 1);
+            args.pop();
+            ex
+        }
+        None => vec![],
+    };
+    let (mut agent, mut brain, mut account_id) = (None, None, None);
+    let mut words: Vec<String> = vec![];
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-h" | "--help" => { println!("{ACP_USAGE}"); exit(0); }
+            "-a" | "--agent" => agent = Some(it.next().unwrap_or_else(|| die(ACP_USAGE))),
+            "--brain" => brain = Some(it.next().unwrap_or_else(|| die(ACP_USAGE))),
+            "--account" => account_id = Some(it.next().unwrap_or_else(|| die(ACP_USAGE))),
+            _ if a.starts_with("--agent=") => agent = Some(a["--agent=".len()..].into()),
+            _ if a.starts_with("--brain=") => brain = Some(a["--brain=".len()..].into()),
+            _ if a.starts_with("--account=") => account_id = Some(a["--account=".len()..].into()),
+            _ if a.starts_with('-') => die(format!("ra acp: unknown option {a}\n{ACP_USAGE}")),
+            _ => words.push(a),
+        }
+    }
+    if words.len() > 2 {
+        die(ACP_USAGE);
+    }
+    let chosen_agent = agent.or_else(default_agent).unwrap_or_else(|| "claude".into());
+    if !agents::known(&chosen_agent) {
+        die(format!("no agent {chosen_agent:?}; choose from {}", agents::ALL.join(", ")));
+    }
+    let hand = words.first().cloned().unwrap_or_else(|| "local".into());
+    let dir = words.get(1).cloned().unwrap_or_else(|| {
+        if hand == "local" {
+            std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| "~".into())
+        } else {
+            "~".into()
+        }
+    });
+    check_machine(&hand);
+    let hand_cwd = or_die(remote::resolve_dir(&hand, &dir));
+
+    if let Some(brain_target) = brain {
+        let texts: Vec<Option<String>> = transport::one_shot(&hand)
+            .and_then(|t| t.call("sync_pack", json!({ "cwd": hand_cwd }), 30))
+            .ok()
+            .and_then(|p| p.get("instructions").and_then(Value::as_array).cloned())
+            .map(|arr| arr.into_iter().map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let context_md = sync::context_md(&hand, &hand_cwd, &texts);
+        let launch = RemoteBrainLaunch {
+            brain: brain_target,
+            hand,
+            hand_cwd,
+            agent: chosen_agent,
+            mode: "acp".into(),
+            session: "new".into(),
+            task: None,
+            extra,
+            account_id,
+            cols: 120,
+            rows: 40,
+            context_md,
+        };
+        let code = or_die(acp::serve_remote_brain(launch, Arc::new(Router::new())));
+        exit(code);
+    }
+
+    let shadow = prepare(&hand, &hand_cwd, &chosen_agent);
+    let code = or_die(acp::serve_local(&chosen_agent, &hand, &hand_cwd, &shadow, &extra));
+    exit(code);
+}
+
 fn main() {
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(String::as_str) == Some("mcp") {
         return cmd_mcp(&argv[1..]);
+    }
+    if argv.first().map(String::as_str) == Some("acp") {
+        cmd_acp(&argv[1..]);
     }
     if argv.first().map(String::as_str) == Some("exec") {
         cmd_exec(&argv[1..]);

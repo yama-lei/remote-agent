@@ -413,6 +413,9 @@ impl Http {
                     }))
                 }
             }
+            (Method::Get, "/admin") | (Method::Get, "/admin/") => {
+                html_reply(200, crate::admin_ui::ADMIN_HTML)
+            }
             (method, p) if p.starts_with("/admin/api/") => {
                 self.admin_api(method.clone(), p.to_string(), query.to_string(), &mut req, &base)
             }

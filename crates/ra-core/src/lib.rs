@@ -3,6 +3,8 @@
 //! A coding agent runs on this computer; its file and shell tools are replaced
 //! by an MCP server whose every call becomes an `hc` command on another machine.
 
+pub mod acp;
+pub mod admin_ui;
 pub mod agents;
 pub mod brain;
 pub mod executor;

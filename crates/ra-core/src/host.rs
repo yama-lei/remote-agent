@@ -239,7 +239,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     println!("  connect  {ra_uri}");
     println!("  add      ra add {} {:?}", opts.name, ra_uri);
     println!("  mcp URL  {origin}/mcp");
-    println!("  admin    {origin}/admin/api/status");
+    println!("  admin UI {origin}/admin");
     let users = tenant::load_users().len();
     let accounts = tenant::load_accounts().len();
     if users > 0 || accounts > 0 {

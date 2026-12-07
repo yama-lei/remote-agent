@@ -42,6 +42,28 @@ pub fn binary(agent: &str) -> String {
         .filter(|s| !s.is_empty()).unwrap_or_else(|| agent.to_string())
 }
 
+/// The ACP stdio server command for an agent (`$RA_<AGENT>_ACP` overrides).
+pub fn acp_command(agent: &str, shadow: &Path, extra: &[String]) -> Result<Vec<String>, String> {
+    if !known(agent) {
+        return Err(format!("unknown agent {agent:?}; choose from {}", ALL.join(", ")));
+    }
+    let env_key = format!("RA_{}_ACP", agent.to_uppercase());
+    let mut cmd = if let Some(custom) = std::env::var(&env_key).ok().filter(|s| !s.trim().is_empty()) {
+        crate::machines::split_cmd(&custom)
+    } else {
+        match agent {
+            "claude" => vec!["claude-agent-acp".into()],
+            "codex" => vec!["codex-acp".into()],
+            "opencode" => vec![binary("opencode"), "acp".into()],
+            "agy" => vec![binary("agy"), "acp".into(), "--settings".into(), shadow.join(".agents/ra-settings.json").display().to_string()],
+            "pi" => vec!["pi-acp".into()],
+            _ => unreachable!(),
+        }
+    };
+    cmd.extend_from_slice(extra);
+    Ok(cmd)
+}
+
 /// Where a program is, the way a shell would find it.
 pub fn which(program: &str) -> Option<PathBuf> {
     let exts: Vec<String> = if cfg!(windows) {

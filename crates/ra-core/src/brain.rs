@@ -96,6 +96,8 @@ pub struct BrainSession {
     pub hand_cwd: String,
     pub workspace: PathBuf,
     pub started_at: u64,
+    is_acp: bool,
+    acp_usage: Mutex<tenant::UsageRecord>,
     io: Mutex<Option<SessionIo>>,
     client_tx: Mutex<Option<mpsc::Sender<String>>>,
     replay: Mutex<ReplayBuf>,
@@ -116,6 +118,9 @@ impl BrainSession {
         if bytes.is_empty() {
             return;
         }
+        if self.is_acp {
+            self.sniff_acp_usage(bytes);
+        }
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
         let seq = self.replay.lock().unwrap().push(b64.clone());
         self.send_client(&json!({
@@ -124,6 +129,37 @@ impl BrainSession {
             "seq": seq,
             "data": b64,
         }));
+    }
+
+    fn sniff_acp_usage(&self, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes);
+        for line in text.lines() {
+            if !(line.contains("inputTokens") || line.contains("input_tokens") || line.contains("costUsd") || line.contains("costUSD")) {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            let usage = v.pointer("/result/usage")
+                .or_else(|| v.pointer("/params/update/usage"))
+                .or_else(|| v.pointer("/params/usage"));
+            let Some(u) = usage else { continue };
+            let inp = u.get("inputTokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64).unwrap_or(0);
+            let out = u.get("outputTokens").or_else(|| u.get("output_tokens")).and_then(Value::as_u64).unwrap_or(0);
+            let cr = u.get("cachedReadTokens").or_else(|| u.get("cache_read_input_tokens")).and_then(Value::as_u64).unwrap_or(0);
+            let cw = u.get("cachedWriteTokens").or_else(|| u.get("cache_creation_input_tokens")).and_then(Value::as_u64).unwrap_or(0);
+            let cost = u.get("costUsd").or_else(|| u.get("costUSD")).or_else(|| u.get("cost_usd")).and_then(Value::as_f64).unwrap_or(0.0);
+            if inp > 0 || out > 0 || cost > 0.0 {
+                let mut acc = self.acp_usage.lock().unwrap();
+                acc.input_tokens += inp;
+                acc.output_tokens += out;
+                acc.cache_read_tokens += cr;
+                acc.cache_write_tokens += cw;
+                acc.cost_usd += cost;
+                acc.turns += 1;
+                if let Some(m) = u.get("model").or_else(|| v.pointer("/result/model")).and_then(Value::as_str) {
+                    if !m.is_empty() { acc.model = m.to_string(); }
+                }
+            }
+        }
     }
 
     fn write_in(&self, bytes: &[u8]) -> Result<(), String> {
@@ -351,8 +387,12 @@ impl BrainManager {
             write_file(&workspace.join(fname), &ctx).map_err(|e| e.to_string())?;
         }
 
-        // 3. Build agent command.
-        let argv = agents::command_with_server(agent, make_mcp_cmd(agent), &workspace, task, &extra, session_mode)?;
+        // 3. Build agent command (`mode == "acp"` launches the agent's ACP server over stdio).
+        let argv = if mode == "acp" {
+            agents::acp_command(agent, &workspace, &extra)?
+        } else {
+            agents::command_with_server(agent, make_mcp_cmd(agent), &workspace, task, &extra, session_mode)?
+        };
         let program = agents::which(&argv[0]).unwrap_or_else(|| PathBuf::from(&argv[0]));
 
         let started_sys = SystemTime::now();
@@ -366,6 +406,8 @@ impl BrainManager {
             hand_cwd: hand_cwd.to_string(),
             workspace: workspace.clone(),
             started_at,
+            is_acp: mode == "acp",
+            acp_usage: Mutex::new(tenant::UsageRecord::default()),
             io: Mutex::new(None),
             client_tx: Mutex::new(Some(client_tx)),
             replay: Mutex::new(ReplayBuf::new()),
@@ -395,13 +437,13 @@ impl BrainManager {
         let runtime = Arc::new(runtime);
         let mgr = self.clone();
 
-        if mode == "stdio" {
+        if mode == "stdio" || mode == "acp" {
             let mut cmd = Command::new(&program);
             cmd.args(&argv[1..])
                 .current_dir(&workspace)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stderr(if mode == "acp" { Stdio::inherit() } else { Stdio::piped() })
                 .env("RA_BRAIN_USER", &user.id)
                 .env("RA_BRAIN_ACCOUNT", &runtime.account_id);
             for (k, v) in &runtime.env {
@@ -417,7 +459,7 @@ impl BrainManager {
             let pid = child.id();
             let stdin = child.stdin.take();
             let stdout = child.stdout.take().expect("piped stdout");
-            let stderr = child.stderr.take().expect("piped stderr");
+            let stderr = child.stderr.take();
             *session.io.lock().unwrap() = Some(SessionIo::Stdio { stdin, pid });
 
             let s_out = session.clone();
@@ -429,21 +471,25 @@ impl BrainManager {
                     s_out.push_output(&buf[..n]);
                 }
             });
-            let s_err = session.clone();
-            let t_err = std::thread::spawn(move || {
-                let mut r = stderr;
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = r.read(&mut buf) {
-                    if n == 0 { break; }
-                    s_err.push_output(&buf[..n]);
-                }
+            let t_err = stderr.map(|err| {
+                let s_err = session.clone();
+                std::thread::spawn(move || {
+                    let mut r = err;
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = r.read(&mut buf) {
+                        if n == 0 { break; }
+                        s_err.push_output(&buf[..n]);
+                    }
+                })
             });
             let s_wait = session.clone();
             let rt = runtime.clone();
             std::thread::spawn(move || {
                 let code = child.wait().ok().and_then(|st| st.code()).unwrap_or(-1);
                 let _ = t_out.join();
-                let _ = t_err.join();
+                if let Some(t) = t_err {
+                    let _ = t.join();
+                }
                 mgr.finish_session(&s_wait, &rt, started_sys, code);
             });
         } else {
@@ -512,6 +558,18 @@ impl BrainManager {
         session.closed.store(true, Ordering::SeqCst);
         runtime.sync_back();
         let mut usage = scan_transcript_usage(&[&runtime.runtime_dir, &runtime.session_dir], started_sys);
+        if usage.total_tokens() == 0 && usage.cost_usd == 0.0 {
+            let acp_u = session.acp_usage.lock().unwrap().clone();
+            if acp_u.total_tokens() > 0 || acp_u.cost_usd > 0.0 {
+                usage = acp_u;
+                if usage.cost_usd == 0.0 && usage.total_tokens() > 0 {
+                    usage.cost_usd = tenant::estimate_cost_usd(
+                        &usage.model, usage.input_tokens, usage.output_tokens,
+                        usage.cache_read_tokens, usage.cache_write_tokens,
+                    );
+                }
+            }
+        }
         usage.ts = now();
         usage.session_id = session.id.clone();
         usage.user_id = session.user_id.clone();
@@ -771,7 +829,19 @@ pub fn run_remote_session<W: Write + Send>(
     launch: RemoteBrainLaunch,
     router: Arc<Router>,
     in_rx: mpsc::Receiver<ClientInput>,
+    out_writer: W,
+) -> Result<(i32, Value), String> {
+    run_remote_session_with_meta(launch, router, in_rx, out_writer, None)
+}
+
+/// Same as `run_remote_session`, optionally notifying `on_started` with the
+/// remote Brain's `workspace` directory once the session has started.
+pub fn run_remote_session_with_meta<W: Write + Send>(
+    launch: RemoteBrainLaunch,
+    router: Arc<Router>,
+    in_rx: mpsc::Receiver<ClientInput>,
     mut out_writer: W,
+    on_started: Option<mpsc::Sender<String>>,
 ) -> Result<(i32, Value), String> {
     let (url, token) = resolve_brain_ws(&launch.brain)?;
     let session_id = format!("b-{}", random_token(9));
@@ -845,8 +915,13 @@ pub fn run_remote_session<W: Write + Send>(
                         started = true;
                         let acct = msg.get("account_id").and_then(Value::as_str).unwrap_or("default");
                         let uid = msg.get("user_id").and_then(Value::as_str).unwrap_or("owner");
-                        eprintln!("ra: {} on brain:{} (user:{uid}, account:{acct}) -> {}:{}",
-                                  launch.agent, launch.brain, launch.hand, launch.hand_cwd);
+                        let ws_dir = msg.get("workspace").and_then(Value::as_str).unwrap_or("").to_string();
+                        if let Some(ref tx) = on_started {
+                            let _ = tx.send(ws_dir);
+                        }
+                        let shown_brain = launch.brain.split('?').next().unwrap_or(&launch.brain);
+                        eprintln!("ra: {} on brain:{shown_brain} (user:{uid}, account:{acct}) -> {}:{}",
+                                  launch.agent, launch.hand, launch.hand_cwd);
                     }
                     "brain_error" => {
                         let err = msg.get("error").and_then(Value::as_str).unwrap_or("brain error");
