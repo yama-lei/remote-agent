@@ -8,7 +8,7 @@ use std::process::{exit, Command};
 use std::time::{Duration, Instant};
 
 use ra_core::agents::{self, Session};
-use ra_core::{hc, mcp, project, remote, sh_join, sh_quote, sync, VERSION};
+use ra_core::{hc, mcp, project, remote, sh_join, sh_quote, sync, transport, wire, VERSION};
 use serde_json::{json, Value};
 
 const HELP: &str = "\
@@ -40,6 +40,7 @@ Commands:
     ra doctor                   check hc, the agents, and each machine's tools
     ra mcp --machine <m> --cwd <dir> --agent <a>
                                 the MCP server the agents talk to (stdio)
+    ra node --stdio             speak the ra wire protocol over stdin/stdout
     ra serve [<machine> [<dir>]] share a machine (default: this computer) as a remote
                                 MCP connector for Claude, ChatGPT or Gemini, through a
                                 Cloudflare tunnel, with OAuth sign-in by passcode
@@ -193,7 +194,13 @@ fn cmd_doctor() -> ! {
     say(Some(true), "ra", &format!("{VERSION}  {ra}"));
     match hc_path() {
         Some(_) => say(Some(true), "hc", &version_of(&hc::bin())),
-        None => say(Some(false), "hc", &format!("not on PATH; install herdr-core: {}", hc::install_command())),
+        None => say(None, "hc", "not installed (optional; needed only for hc machines)"),
+    }
+    for tool in ["rg", "git"] {
+        match agents::which(tool) {
+            Some(_) => say(Some(true), tool, &version_of(tool)),
+            None => say(None, tool, "not installed"),
+        }
     }
     let found = agents::installed();
     for a in agents::ALL {
@@ -207,7 +214,7 @@ fn cmd_doctor() -> ! {
         say(Some(false), "no agent is installed", "");
     }
     if hc_path().is_none() {
-        exit(1);
+        exit(if bad > 0 { 1 } else { 0 });
     }
 
     let probe = "for t in rg git; do command -v $t >/dev/null 2>&1 && echo \"+$t\" || echo \"-$t\"; done";
@@ -336,7 +343,17 @@ fn project_of(dir: &Path) -> Option<project::Marker> {
     dir.ancestors().find_map(project::read_marker)
 }
 
+fn ensure_hc_for(machine: &str) {
+    if !transport::is_local(machine) {
+        ensure_hc();
+    }
+}
+
 fn check_machine(machine: &str) {
+    if transport::is_local(machine) {
+        return;
+    }
+    ensure_hc();
     let found = or_die(hc::machines());
     match found.iter().find(|m| m.name == machine) {
         None => {
@@ -389,6 +406,12 @@ fn main() {
     if argv.first().map(String::as_str) == Some("mcp") {
         return cmd_mcp(&argv[1..]);
     }
+    if argv.first().map(String::as_str) == Some("node") {
+        if argv.len() == 1 || argv.get(1).map(String::as_str) == Some("--stdio") {
+            return wire::serve_stdio();
+        }
+        die("usage: ra node [--stdio]");
+    }
     if argv.first().map(String::as_str) == Some("serve") {
         return cmd_serve(&argv[1..]);
     }
@@ -435,14 +458,14 @@ fn main() {
             if args.len() < 2 || args.len() > 3 {
                 die("usage: ra dirs <machine> [dir]");
             }
-            ensure_hc();
+            ensure_hc_for(&args[1]);
             return println!("{}", remote::list_dirs(&args[1], args.get(2).map(String::as_str).unwrap_or("~")));
         }
         Some("check") => {
             if args.len() != 3 {
                 die("usage: ra check [-a agent] <machine> <dir>");
             }
-            ensure_hc();
+            ensure_hc_for(&args[1]);
             let shadow = project::shadow_dir(&args[1], &or_die(remote::resolve_dir(&args[1], &args[2])));
             println!("{}", shadow.display());
             let agent = agent.or_else(default_agent).unwrap_or_else(|| "claude".into());
@@ -452,7 +475,6 @@ fn main() {
             if args.len() != 3 {
                 die("usage: ra init [-a agent] <machine> <dir>");
             }
-            ensure_hc();
             check_machine(&args[1]);
             let cwd = or_die(remote::resolve_dir(&args[1], &args[2]));
             let agent = agent.or_else(|| last_agent(&args[1], &cwd)).or_else(default_agent)
@@ -462,15 +484,18 @@ fn main() {
             return println!("{}", shadow.display());
         }
         Some("sync") => {
-            ensure_hc();
             let (machine, cwd, known) = match args.len() {
                 1 => {
                     let here = std::env::current_dir().unwrap_or_default();
                     let m = project_of(&here).unwrap_or_else(|| die(
                         "this folder is not a remote project's local folder; give: ra sync <machine> <dir>"));
+                    ensure_hc_for(&m.machine);
                     (m.machine, m.cwd, Some(m.agent).filter(|a| !a.is_empty()))
                 }
-                3 => (args[1].clone(), or_die(remote::resolve_dir(&args[1], &args[2])), None),
+                3 => {
+                    ensure_hc_for(&args[1]);
+                    (args[1].clone(), or_die(remote::resolve_dir(&args[1], &args[2])), None)
+                }
                 _ => die("usage: ra sync [<machine> <dir>]"),
             };
             let agent = agent.or(known).or_else(|| last_agent(&machine, &cwd)).or_else(default_agent)
@@ -481,7 +506,6 @@ fn main() {
         _ => {}
     }
 
-    ensure_hc();
     let default = default_agent();
     let first = agent.clone().or_else(|| default.clone()).unwrap_or_else(|| "claude".into());
     let fixed = agent.is_some(); // otherwise a recent project keeps its own agent

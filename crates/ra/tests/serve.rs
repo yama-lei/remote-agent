@@ -1,6 +1,6 @@
 //! End-to-end test of `ra serve` over real HTTP: discovery, registration, the
 //! passcode sign-in, PKCE, token refresh and MCP calls, as a connector does them.
-//! No tunnel. The tool calls run on this computer and need `hc`.
+//! No tunnel, and no `hc` needed for `local`.
 //!
 //!     cargo test -p ra --test serve -- --nocapture
 
@@ -101,25 +101,16 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-fn has_hc() -> bool {
-    Command::new("hc").args(["exec", "--", "true"]).stdout(Stdio::null()).stderr(Stdio::null())
-        .status().is_ok_and(|s| s.success())
-}
-
 #[test]
 fn a_connector_signs_in_and_calls_tools() {
     let port = free_port();
     let home = std::env::temp_dir().join(common::unique("ra-serve-home"));
     let work = std::env::temp_dir().join(common::unique("ra-serve-work"));
     std::fs::create_dir_all(&work).unwrap();
-    let hc = has_hc();
     let mut cmd = Command::new(RA);
-    cmd.args(["serve", "local"]);
-    if hc {
-        cmd.arg(work.to_str().unwrap());
-    }
-    cmd.args(["--tunnel", "none", "--port", &port.to_string(), "--allow-machine", "helper"])
-        .env("RA_HOME", &home).env("RA_SERVE_PASSCODE", PASSCODE)
+    cmd.args(["serve", "local", work.to_str().unwrap(),
+              "--tunnel", "none", "--port", &port.to_string(), "--allow-machine", "helper"])
+        .env("RA_HOME", &home).env("RA_SERVE_PASSCODE", PASSCODE).env("RA_HC", "/no/such/hc")
         .stdout(Stdio::piped()).stderr(Stdio::inherit());
     let mut child = cmd.spawn().expect("ra serve starts");
     let mut out = BufReader::new(child.stdout.take().unwrap());
@@ -235,23 +226,19 @@ fn a_connector_signs_in_and_calls_tools() {
                          "params": { "name": "Worker", "arguments": { "task": "x" } } }), "application/json");
     t.check("Worker refused", r.json()["result"]["isError"] == true, &r.body);
 
-    if hc {
-        let r = mcp(&json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call",
-                             "params": { "name": "Bash", "arguments": { "command": "echo hello-$((40+2)) && pwd" } } }), both);
-        let event = r.body.lines().find_map(|l| l.strip_prefix("data: ")).unwrap_or("");
-        let reply: Value = serde_json::from_str(event).unwrap_or(Value::Null);
-        let out = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
-        t.check("Bash runs here, answered as SSE",
-                r.header("Content-Type") == Some("text/event-stream") && reply["id"] == 5
-                && out.contains("hello-42") && out.contains(work.file_name().unwrap().to_str().unwrap()), &r.body);
-        std::fs::write(work.join("note.txt"), "first line\n").unwrap();
-        let r = mcp(&json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call",
-                             "params": { "name": "Read", "arguments": { "file_path": "note.txt" } } }), "application/json");
-        t.check("Read answered as JSON", r.json()["result"]["content"][0]["text"].as_str()
-                .is_some_and(|s| s.contains("first line")), &r.body);
-    } else {
-        println!("skipped tool calls: hc cannot run commands on this computer");
-    }
+    let r = mcp(&json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                         "params": { "name": "Bash", "arguments": { "command": "echo hello-$((40+2)) && pwd" } } }), both);
+    let event = r.body.lines().find_map(|l| l.strip_prefix("data: ")).unwrap_or("");
+    let reply: Value = serde_json::from_str(event).unwrap_or(Value::Null);
+    let out = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+    t.check("Bash runs here without hc, answered as SSE",
+            r.header("Content-Type") == Some("text/event-stream") && reply["id"] == 5
+            && out.contains("hello-42") && out.contains(work.file_name().unwrap().to_str().unwrap()), &r.body);
+    std::fs::write(work.join("note.txt"), "first line\n").unwrap();
+    let r = mcp(&json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                         "params": { "name": "Read", "arguments": { "file_path": "note.txt" } } }), "application/json");
+    t.check("Read answered as JSON without hc", r.json()["result"]["content"][0]["text"].as_str()
+            .is_some_and(|s| s.contains("first line")), &r.body);
 
     // Refresh rotates.
     let r = token(&[("grant_type", "refresh_token"), ("refresh_token", &refresh), ("client_id", &client_id)]);

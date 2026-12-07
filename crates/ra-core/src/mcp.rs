@@ -1,8 +1,6 @@
-//! The MCP server (`ra mcp`): gives a coding agent hands on machines managed by
-//! hc. It runs on this computer over stdio; every tool call becomes an `hc`
-//! command (`hc exec`, `hc file`, `hc run`).
+//! The MCP server (`ra mcp`): gives a coding agent hands on any machine reached
+//! through `transport` (in-process `local`, `hc`, or Phase 1+ `ra://` / `ssh://`).
 
-use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -10,13 +8,12 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use crate::{agents, hc, project, remote, sh_join, sh_quote, sv};
+use crate::transport::{self, Router};
+use crate::{agents, hc, project, remote, sv};
 
 pub const MAX_OUTPUT: usize = 30_000; // characters of command output returned to the model
 const MAX_LINE: usize = 2000; // characters per line in Read
-const MAX_ARG: usize = 100_000; // bytes; above this an edit goes through read+write
-const MAX_IMAGE: usize = 5_000_000; // base64 characters
-const HC_TIMEOUT: u64 = 660;
+const RPC_TIMEOUT: u64 = 660;
 
 /// What the server acts on when a call names no machine.
 #[derive(Clone, Debug, Default)]
@@ -122,23 +119,23 @@ fn image_type(path: &str) -> Option<&'static str> {
 
 pub struct Server {
     cfg: Config,
-    homes: Mutex<HashMap<String, String>>,
+    router: Arc<Router>,
 }
 
 impl Server {
     pub fn new(cfg: Config) -> Self {
-        Server { cfg, homes: Mutex::new(HashMap::new()) }
+        Self::with_router(cfg, Arc::new(Router::new()))
     }
 
-    /// `--on`/`--cwd` flags for a machine ("local" = no `--on`).
-    fn at(&self, machine: &str, cwd: Option<&str>) -> Vec<String> {
-        let mut flags = hc::on(machine);
-        let cwd = cwd.filter(|c| !c.is_empty())
-            .or((machine == self.cfg.machine).then_some(self.cfg.cwd.as_str()));
-        if let Some(cwd) = cwd.filter(|c| !c.is_empty()) {
-            flags.extend(sv!["--cwd", cwd]);
-        }
-        flags
+    pub fn with_router(cfg: Config, router: Arc<Router>) -> Self {
+        Server { cfg, router }
+    }
+
+    /// Default working directory for a call on `machine`.
+    fn cwd_for<'a>(&'a self, machine: &str, explicit: Option<&'a str>) -> Option<&'a str> {
+        explicit.filter(|c| !c.is_empty())
+            .or((machine == self.cfg.machine).then_some(self.cfg.cwd.as_str()))
+            .filter(|c| !c.is_empty())
     }
 
     /// The machine argument: a name, a list, or "a,b". Default: the session's.
@@ -160,42 +157,6 @@ impl Server {
         Ok(names.remove(0))
     }
 
-    /// Expand a leading ~ against the machine's home.
-    pub fn expand(&self, machine: &str, path: &str) -> Result<String, String> {
-        if !(path == "~" || path.starts_with("~/")) {
-            return Ok(path.to_string());
-        }
-        let known = self.homes.lock().unwrap().get(machine).cloned();
-        let home = match known {
-            Some(home) => home,
-            None => {
-                let mut args = sv!["exec", "--json"];
-                args.extend(hc::on(machine));
-                args.extend(sv!["--", "sh", "-c", "printf %s \"$HOME\""]);
-                let home = hc::b64(&hc::json(&args, None, HC_TIMEOUT)?, "stdout");
-                self.homes.lock().unwrap().insert(machine.to_string(), home.clone());
-                home
-            }
-        };
-        Ok(format!("{home}{}", &path[1..]))
-    }
-
-    /// Run a script on a machine through a login bash; hc's exec result.
-    fn remote_sh(&self, machine: &str, script: &str, cwd: Option<&str>, timeout: u64) -> Result<Value, String> {
-        let mut args = sv!["exec", "--json"];
-        args.extend(self.at(machine, cwd));
-        args.extend(sv!["--timeout", timeout, "--", "bash", "-lc", script]);
-        hc::json(&args, None, timeout + 30)
-    }
-
-    fn path_arg(&self, machine: &str, a: &Value) -> Result<String, String> {
-        let path = self.expand(machine, arg(a, "file_path").unwrap_or(""))?;
-        if path.is_empty() {
-            return Err("file_path is required".into());
-        }
-        Ok(path)
-    }
-
     // ------------------------------------------------------------------ tools
 
     fn bash(&self, a: &Value) -> Answer {
@@ -208,9 +169,15 @@ impl Server {
         }
         let timeout = int(a, "timeout").unwrap_or(120).clamp(1, 600) as u64;
         let run = |m: &str| -> (String, bool) {
-            let r = match self.remote_sh(m, command, arg(a, "cwd"), timeout) {
+            let cwd = self.cwd_for(m, arg(a, "cwd"));
+            let r = match self.router.call(m, "exec", json!({
+                "command": command,
+                "cwd": cwd,
+                "timeout": timeout,
+                "login": true,
+            }), timeout + 30) {
                 Ok(r) => r,
-                Err(e) => return (format!("[hc error: {e}]"), true),
+                Err(e) => return (format!("[error: {e}]"), true),
             };
             let (out, err) = (hc::b64(&r, "stdout"), hc::b64(&r, "stderr"));
             let mut all = out.clone();
@@ -238,7 +205,7 @@ impl Server {
                 notes.push(format!("exit code {}", shown("code")));
             }
             if truthy("truncated") {
-                notes.push("output truncated by hc".into());
+                notes.push("output truncated".into());
             }
             if !notes.is_empty() {
                 if !all.is_empty() {
@@ -266,94 +233,82 @@ impl Server {
 
     fn start_background(&self, machine: &str, command: &str, a: &Value) -> Result<String, String> {
         let name = arg(a, "name").map(str::to_string).unwrap_or_else(|| format!("ra-{}", token()));
-        let mut args = sv!["run", "--json"];
-        args.extend(self.at(machine, arg(a, "cwd")));
-        args.extend(sv!["--bg", "--name", name, "--outlive-parent", "--no-notify", "--label", "ra=bg",
-                        "--", "bash", "-lc", command]);
-        let r = hc::json(&args, None, HC_TIMEOUT)?;
-        let addr = r.get("address").and_then(Value::as_str).unwrap_or(&name);
+        let cwd = self.cwd_for(machine, arg(a, "cwd"));
+        let r = self.router.call(machine, "bg_start", json!({
+            "command": command,
+            "cwd": cwd,
+            "name": name,
+        }), RPC_TIMEOUT)?;
+        let addr = r.get("id").and_then(Value::as_str).unwrap_or(&name);
         Ok(format!("Started in the background as {addr} (name {name}). It keeps running if the \
                     connection drops. Use BashOutput with id \"{addr}\" to read, wait for, \
                     send input to, or kill it."))
     }
 
     fn bash_output(&self, a: &Value) -> Answer {
-        let mut tid = arg(a, "id").ok_or("id is required")?.to_string();
-        if !tid.contains('/') {
-            let m = self.one_machine(a)?;
-            if m != "local" {
-                tid = format!("{m}/{tid}");
-            }
-        }
-        let hc = |args: Vec<String>, timeout: u64| hc::json(&args, None, timeout);
-        let mut notes = vec![];
-        if let Some(input) = a.get("input").filter(|v| !v.is_null()) {
-            let input = input.as_str().map(str::to_string).unwrap_or_else(|| input.to_string());
-            hc(sv!["send", "--json", tid, input], HC_TIMEOUT)?;
-            notes.push("input sent".to_string());
-        }
-        if flag(a, "kill") {
-            hc(sv!["kill", "--json", tid], HC_TIMEOUT)?;
-            notes.push("killed".into());
-        }
-        let wait = int(a, "wait").unwrap_or(0).min(600);
-        if wait > 0 {
-            let w = hc(sv!["wait", "--json", "--timeout", wait, tid], wait as u64 + 30)?;
-            if w.get("reason").and_then(Value::as_str) == Some("timeout") {
-                notes.push(format!("still running after waiting {wait}s"));
-            }
-        }
-        let info = hc(sv!["get", "--json", tid], HC_TIMEOUT)?;
-        let finished = info.get("state").and_then(Value::as_str) == Some("finished");
-        let state = if !finished {
-            info.get("state").and_then(Value::as_str).unwrap_or("?").to_string()
-        } else if info.get("signal").is_some_and(|s| !s.is_null()) {
-            format!("finished, signal {}", info["signal"].to_string().trim_matches('"'))
-        } else {
-            format!("finished, exit code {}", info.get("exit_code").unwrap_or(&Value::Null))
+        let raw_id = arg(a, "id").ok_or("id is required")?.to_string();
+        let (m, job_id) = match raw_id.split_once('/') {
+            Some((prefix, rest)) => (prefix.to_string(), if prefix == "local" { rest.to_string() } else { raw_id.clone() }),
+            None => (self.one_machine(a)?, raw_id.clone()),
         };
-        let lines = int(a, "lines").unwrap_or(100).clamp(0, 5000);
-        let r = hc(sv!["read", "--json", "--lines", lines, tid], HC_TIMEOUT)?;
+        let wait = int(a, "wait").unwrap_or(0).clamp(0, 600) as u64;
+        let lines = int(a, "lines").unwrap_or(100).clamp(0, 5000) as u64;
+        let r = self.router.call(&m, "bg_op", json!({
+            "id": job_id,
+            "input": a.get("input").filter(|v| !v.is_null()),
+            "kill": flag(a, "kill"),
+            "wait": wait,
+            "lines": lines,
+            "remove": flag(a, "remove"),
+        }), wait + 30)?;
+
+        let tid = r.get("id").and_then(Value::as_str).unwrap_or(&raw_id);
+        let finished = r.get("state").and_then(Value::as_str) == Some("finished");
+        let state = if !finished {
+            r.get("state").and_then(Value::as_str).unwrap_or("?").to_string()
+        } else if r.get("signal").is_some_and(|s| !s.is_null()) {
+            format!("finished, signal {}", r["signal"].to_string().trim_matches('"'))
+        } else {
+            format!("finished, exit code {}", r.get("exit_code").unwrap_or(&Value::Null))
+        };
         let out = clip(r.get("text").and_then(Value::as_str).unwrap_or("").trim_end_matches('\n'), MAX_OUTPUT);
-        if flag(a, "remove") && finished {
-            hc(sv!["rm", "--json", tid], HC_TIMEOUT)?;
-            notes.push("removed".into());
-        }
+        let notes: Vec<&str> = r.get("notes").and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
         let notes = if notes.is_empty() { String::new() } else { format!("; {}", notes.join("; ")) };
         text(format!("[{tid}: {state}{notes}]\n{}", if out.is_empty() { "(no output)" } else { &out }))
     }
 
     fn read(&self, a: &Value) -> Answer {
         let m = self.one_machine(a)?;
-        let path = self.path_arg(&m, a)?;
-        if let Some(mime) = image_type(&path) {
-            let mut args = sv!["exec", "--json"];
-            args.extend(self.at(&m, None));
-            args.extend(sv!["--", "cat", path]);
-            let r = hc::json(&args, None, HC_TIMEOUT)?;
-            if hc::code(&r) != 0 {
-                let err = hc::b64(&r, "stderr");
-                return Err(if err.trim().is_empty() { format!("cannot read {path}") } else { err.trim().into() });
-            }
-            let data = r.get("stdout").and_then(Value::as_str).unwrap_or("");
-            if r.get("truncated").and_then(Value::as_bool).unwrap_or(false) || data.len() > MAX_IMAGE {
-                return Err(format!("{path} is too large to return as an image"));
-            }
+        let path = arg(a, "file_path").ok_or("file_path is required")?;
+        let cwd = self.cwd_for(&m, None);
+        if let Some(mime) = image_type(path) {
+            let r = self.router.call(&m, "file_read", json!({
+                "path": path,
+                "cwd": cwd,
+                "raw": true,
+            }), RPC_TIMEOUT)?;
+            let data = r.get("data").and_then(Value::as_str).unwrap_or("");
             return Ok((vec![json!({ "type": "image", "data": data, "mimeType": mime })], false));
         }
-        let offset = int(a, "offset").unwrap_or(1);
-        let limit = int(a, "limit").unwrap_or(2000);
-        let mut args = sv!["file", "read", "--json"];
-        args.extend(self.at(&m, None));
-        args.extend(sv!["--offset", offset.max(1), "--limit", limit.max(1), path]);
-        let r = hc::json(&args, None, HC_TIMEOUT)?;
+        let offset = int(a, "offset").unwrap_or(1).max(1);
+        let limit = int(a, "limit").unwrap_or(2000).max(1);
+        let r = self.router.call(&m, "file_read", json!({
+            "path": path,
+            "cwd": cwd,
+            "offset": offset,
+            "limit": limit,
+            "raw": false,
+        }), RPC_TIMEOUT)?;
+        let shown_path = r.get("path").and_then(Value::as_str).unwrap_or(path);
         let body = r.get("text").and_then(Value::as_str).unwrap_or("");
         let total = r.get("lines").and_then(Value::as_i64).unwrap_or(0);
         if body.is_empty() {
             return text(if total == 0 {
-                format!("[{path}: empty file]")
+                format!("[{shown_path}: empty file]")
             } else {
-                format!("[{path} has {total} lines; nothing at offset {offset}]")
+                format!("[{shown_path} has {total} lines; nothing at offset {offset}]")
             });
         }
         let first = r.get("first").and_then(Value::as_i64).unwrap_or(offset);
@@ -376,19 +331,21 @@ impl Server {
 
     fn write(&self, a: &Value) -> Answer {
         let m = self.one_machine(a)?;
-        let path = self.path_arg(&m, a)?;
+        let path = arg(a, "file_path").ok_or("file_path is required")?;
         let content = a.get("content").and_then(Value::as_str).ok_or("content is required")?;
-        let mut args = sv!["file", "write", "--json"];
-        args.extend(self.at(&m, None));
-        args.push(path.clone());
-        let r = hc::json(&args, Some(content.as_bytes()), HC_TIMEOUT)?;
+        let cwd = self.cwd_for(&m, None);
+        let r = self.router.call(&m, "file_write", json!({
+            "path": path,
+            "cwd": cwd,
+            "content": content,
+        }), RPC_TIMEOUT)?;
         let bytes = r.get("bytes").and_then(Value::as_u64).unwrap_or(content.len() as u64);
-        text(format!("Wrote {bytes} bytes to {m}:{}", r.get("path").and_then(Value::as_str).unwrap_or(&path)))
+        text(format!("Wrote {bytes} bytes to {m}:{}", r.get("path").and_then(Value::as_str).unwrap_or(path)))
     }
 
     fn edit(&self, a: &Value) -> Answer {
         let m = self.one_machine(a)?;
-        let path = self.expand(&m, arg(a, "file_path").unwrap_or(""))?;
+        let path = arg(a, "file_path").unwrap_or("");
         let (Some(old), Some(new)) = (a.get("old_string").and_then(Value::as_str),
                                       a.get("new_string").and_then(Value::as_str)) else {
             return Err("file_path, old_string and new_string are required".into());
@@ -403,98 +360,47 @@ impl Server {
             return Err("old_string is empty; use Write to create a file".into());
         }
         let all = flag(a, "replace_all");
-        let mut count = 1;
-        let file = |verb: &str| {
-            let mut args = sv!["file", verb, "--json"];
-            args.extend(self.at(&m, None));
-            args
-        };
-        if all || old.len() > MAX_ARG || new.len() > MAX_ARG {
-            let mut args = file("read");
-            args.push(path.clone());
-            let r = hc::json(&args, None, HC_TIMEOUT)?;
-            let body = r.get("text").and_then(Value::as_str).unwrap_or("");
-            count = body.matches(old).count();
-            if count == 0 {
-                return Err("the old text is not in the file (read it again: exact text)".into());
-            }
-            if count > 1 && !all {
-                return Err(format!("the old text is in the file {count} times (add lines around it)"));
-            }
-            let mut args = file("write");
-            args.push(path.clone());
-            hc::json(&args, Some(body.replace(old, new).as_bytes()), HC_TIMEOUT)?;
-        } else {
-            let mut args = file("edit");
-            args.extend(sv![format!("--old={old}"), format!("--new={new}"), path]);
-            hc::json(&args, None, HC_TIMEOUT)?;
-        }
+        let cwd = self.cwd_for(&m, None);
+        let r = self.router.call(&m, "file_edit", json!({
+            "path": path,
+            "cwd": cwd,
+            "old_string": old,
+            "new_string": new,
+            "replace_all": all,
+        }), RPC_TIMEOUT)?;
+        let shown = r.get("path").and_then(Value::as_str).unwrap_or(path);
+        let count = r.get("count").and_then(Value::as_u64).unwrap_or(1);
         let times = if count > 1 { format!(" ({count} places)") } else { String::new() };
-        text(format!("Edited {m}:{path}{times}\n{}", edit_diff(old, new).join("\n")))
+        text(format!("Edited {m}:{shown}{times}\n{}", edit_diff(old, new).join("\n")))
     }
 
     fn grep(&self, a: &Value) -> Answer {
         let m = self.one_machine(a)?;
         let pattern = arg(a, "pattern").ok_or("pattern is required")?;
-        let path = self.expand(&m, arg(a, "path").unwrap_or("."))?;
+        let path = arg(a, "path").unwrap_or(".");
         let mode = arg(a, "output_mode").unwrap_or("files_with_matches");
         let limit = int(a, "head_limit").unwrap_or(200).clamp(1, 2000) as usize;
-        // Unreadable files are not news.
-        let mut rg = sv!["rg", "--color", "never", "--no-messages"];
-        let mut gr = sv!["grep", "-rIEs", "--exclude-dir=.git", "--exclude-dir=node_modules"];
-        if flag(a, "ignore_case") {
-            rg.push("-i".into());
-            gr.push("-i".into());
-        }
-        if flag(a, "multiline") {
-            rg.extend(sv!["-U", "--multiline-dotall"]);
-        }
-        if let Some(glob) = arg(a, "glob") {
-            rg.extend(sv!["--glob", glob]);
-            gr.push(format!("--include={glob}"));
-        }
-        if let Some(kind) = arg(a, "type") {
-            rg.extend(sv!["--type", kind]);
-        }
-        match mode {
-            "files_with_matches" => {
-                rg.extend(sv!["-l", "--sortr", "modified"]);
-                gr.push("-l".into());
-            }
-            "count" => {
-                rg.push("-c".into());
-                gr.push("-c".into());
-            }
-            _ => {
-                rg.extend(sv!["--no-heading", "-n"]);
-                gr.push("-n".into());
-                if let Some(ctx) = int(a, "context") {
-                    rg.extend(sv!["-C", ctx]);
-                    gr.extend(sv!["-C", ctx]);
-                }
-            }
-        }
-        rg.extend(sv!["-e", pattern, "--", path]);
-        gr.extend(sv!["-e", pattern, "--", path]);
-        let script = format!("if command -v rg >/dev/null 2>&1; then {}; else {}; fi 2>&1 | head -n {}",
-                             sh_join(&rg), sh_join(&gr), limit + 1);
-        let r = self.remote_sh(&m, &script, None, 120)?;
-        let out = hc::b64(&r, "stdout");
-        let mut lines: Vec<&str> = out.trim_end_matches('\n').split('\n').collect();
-        if mode != "content" {
-            lines.retain(|l| !l.is_empty());
-        }
-        if lines.is_empty() || lines == [""] {
+        let cwd = self.cwd_for(&m, None);
+        let r = self.router.call(&m, "grep", json!({
+            "pattern": pattern,
+            "path": path,
+            "cwd": cwd,
+            "output_mode": mode,
+            "head_limit": limit,
+            "ignore_case": flag(a, "ignore_case"),
+            "multiline": flag(a, "multiline"),
+            "glob": arg(a, "glob"),
+            "type": arg(a, "type"),
+            "context": int(a, "context"),
+        }), 150)?;
+        let lines: Vec<&str> = r.get("lines").and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if lines.is_empty() {
             return text("No matches found");
         }
-        if mode == "count" {
-            lines.retain(|l| !l.ends_with(":0"));
-            if lines.is_empty() {
-                return text("No matches found");
-            }
-        }
         let mut shown = lines.iter().take(limit).map(|l| cut_line(l)).collect::<Vec<_>>().join("\n");
-        if lines.len() > limit {
+        if r.get("truncated").and_then(Value::as_bool).unwrap_or(false) || lines.len() > limit {
             shown.push_str(&format!("\n[more than {limit} lines; narrow the search or raise head_limit]"));
         }
         text(clip(&shown, MAX_OUTPUT))
@@ -503,27 +409,23 @@ impl Server {
     fn glob(&self, a: &Value) -> Answer {
         let m = self.one_machine(a)?;
         let pattern = arg(a, "pattern").ok_or("pattern is required")?;
-        let path = self.expand(&m, arg(a, "path").unwrap_or("."))?;
-        let limit = 200;
-        // Fallback without rg: find's -path lets * cross directories, so it can over-match.
-        let find_pat = format!("./{}", pattern.replace("**/", "").trim_start_matches('/'));
-        let script = format!(
-            "cd {} || exit 2; if command -v rg >/dev/null 2>&1; then \
-             rg --files --hidden --glob '!.git' --glob {} --sortr modified; \
-             else find . -name .git -prune -o -type f -path {} -print | sed 's|^\\./||'; fi \
-             2>/dev/null | head -n {}",
-            sh_quote(&path), sh_quote(pattern), sh_quote(&find_pat), limit + 1);
-        let r = self.remote_sh(&m, &script, None, 120)?;
-        let out = hc::b64(&r, "stdout");
-        if hc::code(&r) == 2 {
-            return Err(if out.trim().is_empty() { format!("cannot enter {path}") } else { out.trim().into() });
-        }
-        let lines: Vec<&str> = out.split('\n').filter(|l| !l.is_empty()).collect();
-        if lines.is_empty() {
+        let path = arg(a, "path").unwrap_or(".");
+        let limit = 200usize;
+        let cwd = self.cwd_for(&m, None);
+        let r = self.router.call(&m, "glob", json!({
+            "pattern": pattern,
+            "path": path,
+            "cwd": cwd,
+            "limit": limit,
+        }), 150)?;
+        let files: Vec<&str> = r.get("files").and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if files.is_empty() {
             return text("No files found");
         }
-        let mut shown = lines.iter().take(limit).copied().collect::<Vec<_>>().join("\n");
-        if lines.len() > limit {
+        let mut shown = files.iter().take(limit).copied().collect::<Vec<_>>().join("\n");
+        if r.get("truncated").and_then(Value::as_bool).unwrap_or(false) || files.len() > limit {
             shown.push_str(&format!("\n[more than {limit} files; narrow the pattern]"));
         }
         text(shown)
@@ -547,6 +449,11 @@ impl Server {
                  at {agent}'s trust question. Ask the user to run `ra -a {agent} {m} {cwd}` once in a \
                  terminal and accept it; then start the worker again."));
         }
+        if !transport::has_hc() {
+            return Err(format!(
+                "Worker needs `hc` (herdr-core) to open an interactive terminal on this computer; \
+                 install it with: {}", hc::install_command()));
+        }
         let name = arg(a, "name").map(str::to_string).unwrap_or_else(|| format!("w-{}", token()));
         let me = std::env::var("HC_TERMINAL_ID").ok().filter(|s| !s.is_empty());
         if let Some(me) = &me {
@@ -558,7 +465,7 @@ impl Server {
         let ra = std::env::current_exe().map_err(|e| format!("cannot find ra: {e}"))?;
         let r = hc::json(&sv!["run", "--json", "--bg", "--name", name, "--label", "ra=worker",
                               "--label", format!("ra.machine={m}"), "--",
-                              ra.display(), "-a", agent, m, cwd, task], None, HC_TIMEOUT)?;
+                              ra.display(), "-a", agent, m, cwd, task], None, RPC_TIMEOUT)?;
         let addr = r.get("address").and_then(Value::as_str).unwrap_or(&name);
         let mut out = format!(
             "Worker {name} started as local terminal {addr}, working on {m}:{cwd}. \
@@ -627,10 +534,9 @@ impl Server {
             }
             return s;
         }
-        format!("These tools act on {}:{}, a machine reached through hc, not on the user's \
-                 computer. File paths and commands are on that machine. Pass machine only to \
-                 reach a different one; machine \"local\" is the user's own computer.",
-                self.cfg.machine, if self.cfg.cwd.is_empty() { "~" } else { &self.cfg.cwd })
+        format!("These tools act on {place}, reached through ra. File paths and commands are on \
+                 that machine. Pass machine only to reach a different one; machine \"local\" is \
+                 the user's own computer.")
     }
 }
 
@@ -638,7 +544,7 @@ impl Server {
 
 pub fn tools() -> Value {
     let machine = json!({ "type": "string",
-        "description": "Machine name from hc. Omit for this session's machine. \
+        "description": "Machine name. Omit for this session's machine. \
                         \"local\" is the user's own computer." });
     let machines = json!({
         "description": "Machine name, or several (list or comma-separated) to run the \
@@ -647,23 +553,22 @@ pub fn tools() -> Value {
     json!([
         { "name": "Bash",
           "annotations": { "title": "Run a command", "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true },
-          "description": "Run a shell command on the remote machine (login bash). Each call starts \
-                          in the project directory; the working directory does not carry over, so \
-                          chain with && or pass cwd. Runs up to `timeout` seconds (default 120, \
-                          max 600). For servers, builds, training or anything slow, set \
-                          run_in_background: it runs in a persistent terminal that survives \
-                          disconnects, and you follow it with BashOutput.",
+          "description": "Run a shell command on the target machine (login bash, or PowerShell on \
+                          Windows). Each call starts in the project directory; the working directory \
+                          does not carry over, so chain with && or pass cwd. Runs up to `timeout` \
+                          seconds (default 120, max 600). For servers, builds, training or anything \
+                          slow, set run_in_background and follow it with BashOutput.",
           "inputSchema": { "type": "object", "required": ["command"], "properties": {
               "command": { "type": "string" },
               "timeout": { "type": "integer", "description": "Seconds, default 120, max 600" },
               "run_in_background": { "type": "boolean" },
               "name": { "type": "string",
-                        "description": "Name for a background terminal: a-z 0-9 - _, max 32" },
+                        "description": "Name for a background job: a-z 0-9 - _, max 32" },
               "cwd": { "type": "string", "description": "Directory on the machine" },
               "machine": machines } } },
         { "name": "BashOutput",
           "annotations": { "title": "Follow a background command", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
-          "description": "Follow a background terminal started by Bash or Worker: read its recent \
+          "description": "Follow a background command started by Bash or Worker: read its recent \
                           output and state. Optionally wait for it to finish first, send it a line \
                           of input, kill it, or remove it once finished. Use wait, never sleep.",
           "inputSchema": { "type": "object", "required": ["id"], "properties": {
@@ -677,7 +582,7 @@ pub fn tools() -> Value {
               "machine": machine } } },
         { "name": "Read",
           "annotations": { "title": "Read a file", "readOnlyHint": true, "openWorldHint": false },
-          "description": "Read a file on the remote machine, with line numbers. Paths are absolute \
+          "description": "Read a file on the target machine, with line numbers. Paths are absolute \
                           or relative to the project directory. Reads 2000 lines by default; use \
                           offset and limit for more. PNG, JPG, GIF and WebP files come back as \
                           images.",
@@ -688,7 +593,7 @@ pub fn tools() -> Value {
               "machine": machine } } },
         { "name": "Write",
           "annotations": { "title": "Write a file", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
-          "description": "Create or overwrite a file on the remote machine, making missing folders. \
+          "description": "Create or overwrite a file on the target machine, making missing folders. \
                           Prefer Edit for changes to an existing file.",
           "inputSchema": { "type": "object", "required": ["file_path", "content"], "properties": {
               "file_path": { "type": "string" },
@@ -696,7 +601,7 @@ pub fn tools() -> Value {
               "machine": machine } } },
         { "name": "Edit",
           "annotations": { "title": "Edit a file", "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false },
-          "description": "Replace exact text in a file on the remote machine. old_string must match \
+          "description": "Replace exact text in a file on the target machine. old_string must match \
                           the file exactly and occur once, unless replace_all is set. Nothing is \
                           changed when it fails.",
           "inputSchema": { "type": "object", "required": ["file_path", "old_string", "new_string"],
@@ -708,7 +613,7 @@ pub fn tools() -> Value {
               "machine": machine } } },
         { "name": "Grep",
           "annotations": { "title": "Search file contents", "readOnlyHint": true, "openWorldHint": false },
-          "description": "Search file contents on the remote machine with a regular expression \
+          "description": "Search file contents on the target machine with a regular expression \
                           (ripgrep; grep -E where ripgrep is missing). output_mode: \
                           files_with_matches (default), content, or count.",
           "inputSchema": { "type": "object", "required": ["pattern"], "properties": {
@@ -724,7 +629,7 @@ pub fn tools() -> Value {
               "machine": machine } } },
         { "name": "Glob",
           "annotations": { "title": "Find files", "readOnlyHint": true, "openWorldHint": false },
-          "description": "Find files by glob pattern on the remote machine, newest first, e.g. \
+          "description": "Find files by glob pattern on the target machine, newest first, e.g. \
                           **/*.py or src/**/*.ts.",
           "inputSchema": { "type": "object", "required": ["pattern"], "properties": {
               "pattern": { "type": "string" },
@@ -842,9 +747,9 @@ mod tests {
         let s = Server::new(Config { machine: "m".into(), cwd: "/p".into(), agent: "claude".into(), share: None });
         assert_eq!(s.machines_of(&a), ["a", "b"]);
         assert_eq!(s.machines_of(&json!({})), ["m"]);
-        assert_eq!(s.at("m", None), ["--on", "m", "--cwd", "/p"]);
-        assert_eq!(s.at("other", None), ["--on", "other"]);
-        assert_eq!(s.at("local", Some("/x")), ["--cwd", "/x"]);
+        assert_eq!(s.cwd_for("m", None), Some("/p"));
+        assert_eq!(s.cwd_for("other", None), None);
+        assert_eq!(s.cwd_for("local", Some("/x")), Some("/x"));
         assert_eq!(image_type("/a/B.PNG"), Some("image/png"));
         assert_eq!(tools().as_array().unwrap().len(), 8);
     }

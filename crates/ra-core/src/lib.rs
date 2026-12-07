@@ -4,12 +4,15 @@
 //! by an MCP server whose every call becomes an `hc` command on another machine.
 
 pub mod agents;
+pub mod executor;
 pub mod hc;
 pub mod mcp;
 pub mod project;
 pub mod remote;
 pub mod serve;
 pub mod sync;
+pub mod transport;
+pub mod wire;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

@@ -7,7 +7,8 @@ use std::io::Write;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use ra_core::agents::{self, Session};
-use ra_core::hc::{self, Machine};
+use ra_core::hc::Machine;
+use ra_core::transport;
 use ra_core::project::{self, Recent};
 use ra_core::remote;
 use serde_json::Value;
@@ -488,7 +489,7 @@ impl Picker {
 /// Run the picker. `Ok(None)` when the person backed out.
 pub fn pick(agent: &str, agent_fixed: bool, machine: Option<&str>, ask_session: bool)
             -> Result<Option<Picked>, String> {
-    let machines = hc::machines()?;
+    let machines = transport::machines()?;
     let mut agents: Vec<String> = agents::installed().iter().map(|a| a.to_string()).collect();
     if agents.is_empty() {
         agents.push("claude".into());

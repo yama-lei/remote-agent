@@ -9,21 +9,21 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use serde_json::Value;
+use base64::Engine;
+use serde_json::{json, Value};
 
 use crate::project::{self, write_file, Marker};
-use crate::{agents, hc};
+use crate::{agents, transport};
 
 pub const INSTRUCTION_FILES: [&str; 4] = ["CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md", "GEMINI.md"];
 const SKILL_ROOTS: [&str; 2] = [".claude/skills", ".agents/skills"];
 const WHOLE_DIRS: [&str; 2] = [".claude/commands", ".claude/agents"];
 /// Files named in a skill's note before the rest are counted.
 pub const MAX_LISTED: usize = 30;
-const MAX_ARCHIVE: usize = 30_000_000; // base64 characters
 const MAX_FILE: u64 = 2_000_000;
 
 /// One exec: the archive on stdout, each skill's file list on stderr.
-const SYNC_SCRIPT: &str = r##"shopt -s nullglob
+pub(crate) const SYNC_SCRIPT: &str = r##"shopt -s nullglob
 {
 for s in .claude/skills/*/ .agents/skills/*/; do
   s=${s%/}
@@ -109,7 +109,7 @@ pub fn insert_note(skill_md: &str, note: &str) -> String {
 }
 
 /// `# <skill dir>` headers followed by `./file` lines, as the sync script prints them.
-fn parse_listing(text: &str) -> HashMap<String, Vec<String>> {
+pub(crate) fn parse_listing(text: &str) -> HashMap<String, Vec<String>> {
     let mut all: HashMap<String, Vec<String>> = HashMap::new();
     let mut current = None;
     for line in text.lines() {
@@ -170,28 +170,36 @@ fn unpack(archive: &[u8], shadow: &Path, machine: &str, cwd: &str,
     Ok(skills)
 }
 
-/// Replace the local copies of the project's skills, commands and agents.
-/// When the machine cannot be asked, the copies from last time stay.
-pub fn sync_agent_dirs(machine: &str, cwd: &str, shadow: &Path) -> Result<usize, String> {
-    let r = hc::exec_sh(machine, Some(cwd), SYNC_SCRIPT, 60, false)?;
-    let data = r.get("stdout").and_then(Value::as_str).unwrap_or("");
-    if r.get("truncated").and_then(Value::as_bool).unwrap_or(false) || data.len() > MAX_ARCHIVE {
-        return Err("the project's skills, commands and agents are too large to copy".into());
-    }
+fn listing_from_json(v: Option<&Value>) -> HashMap<String, Vec<String>> {
+    let Some(obj) = v.and_then(Value::as_object) else { return HashMap::new() };
+    obj.iter().map(|(k, val)| {
+        let files = val.as_array().map(|arr| {
+            arr.iter().filter_map(Value::as_str).map(str::to_string).collect()
+        }).unwrap_or_default();
+        (k.clone(), files)
+    }).collect()
+}
+
+fn apply_pack(pack: &Value, machine: &str, cwd: &str, shadow: &Path) -> Result<usize, String> {
+    let data = pack.get("archive").and_then(Value::as_str).unwrap_or("");
     for dir in SKILL_ROOTS.iter().chain(&WHOLE_DIRS) {
         let _ = std::fs::remove_dir_all(shadow.join(dir));
     }
     if data.is_empty() {
         return Ok(0);
     }
-    unpack(&hc::b64_bytes(&r, "stdout"), shadow, machine, cwd, &parse_listing(&hc::b64(&r, "stderr")))
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data)
+        .map_err(|e| format!("invalid sync archive: {e}"))?;
+    let listing = listing_from_json(pack.get("listing"));
+    unpack(&bytes, shadow, machine, cwd, &listing)
 }
 
-fn remote_file(machine: &str, cwd: &str, path: &str) -> Option<String> {
-    let mut args = crate::sv!["file", "read", "--json"];
-    args.extend(hc::on(machine));
-    args.extend(crate::sv!["--cwd", cwd, path]);
-    hc::json(&args, None, 90).ok()?.get("text")?.as_str().map(str::to_string)
+/// Replace the local copies of the project's skills, commands and agents.
+/// When the machine cannot be asked, the copies from last time stay.
+pub fn sync_agent_dirs(machine: &str, cwd: &str, shadow: &Path) -> Result<usize, String> {
+    let t = transport::one_shot(machine)?;
+    let pack = t.call("sync_pack", json!({ "cwd": cwd }), 90)?;
+    apply_pack(&pack, machine, cwd, shadow)
 }
 
 /// Make (or refresh) the local folder for `machine:cwd` and return it. `cwd` is
@@ -203,16 +211,20 @@ pub fn prepare(machine: &str, cwd: &str, agent: &str) -> Result<(PathBuf, Vec<St
     project::write_marker(&shadow, &Marker { machine: machine.into(), cwd: cwd.into(), agent: agent.into() })
         .map_err(io)?;
     agents::write_configs(&shadow, machine, cwd).map_err(io)?;
-    let (synced, texts) = std::thread::scope(|s| {
-        let sync = s.spawn(|| sync_agent_dirs(machine, cwd, &shadow));
-        let reads: Vec<_> = INSTRUCTION_FILES.iter()
-            .map(|p| s.spawn(move || remote_file(machine, cwd, p))).collect();
-        let texts: Vec<Option<String>> = reads.into_iter().map(|h| h.join().unwrap_or(None)).collect();
-        (sync.join().unwrap_or_else(|_| Err("sync failed".into())), texts)
-    });
     let mut warnings = vec![];
-    if let Err(e) = synced {
-        warnings.push(format!("could not copy the remote project's skills: {e}"));
+    let mut texts: Vec<Option<String>> = vec![None; INSTRUCTION_FILES.len()];
+    match transport::one_shot(machine).and_then(|t| t.call("sync_pack", json!({ "cwd": cwd }), 90)) {
+        Ok(pack) => {
+            if let Err(e) = apply_pack(&pack, machine, cwd, &shadow) {
+                warnings.push(format!("could not copy the remote project's skills: {e}"));
+            }
+            if let Some(arr) = pack.get("instructions").and_then(Value::as_array) {
+                texts = arr.iter().map(|v| v.as_str().map(str::to_string)).collect();
+            }
+        }
+        Err(e) => {
+            warnings.push(format!("could not copy the remote project's skills: {e}"));
+        }
     }
     let text = context_md(machine, cwd, &texts);
     // Claude Code reads the first; Codex, pi, opencode and agy the second.
