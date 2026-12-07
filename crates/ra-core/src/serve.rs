@@ -43,6 +43,8 @@ pub struct Options {
     pub auth: bool,
     pub passcode: String,
     pub reset: bool,
+    /// Optional static Bearer token accepted on `/mcp` and `/health` (used by `ra host`).
+    pub bearer_token: Option<String>,
 }
 
 // ---------------------------------------------------------------- helpers
@@ -66,7 +68,7 @@ fn sha256_b64(s: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(s.as_bytes()))
 }
 
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -265,6 +267,7 @@ struct Http {
     state: Mutex<State>,
     auth: bool,
     passcode: String,
+    bearer_token: Option<String>,
     place: String,
 }
 
@@ -388,6 +391,24 @@ impl Http {
                     Err(r) => r,
                 }
             }
+            (Method::Get, "/health") => {
+                if let Some(r) = self.unauthorized(&req, &base) {
+                    r
+                } else {
+                    json_reply(200, &json!({
+                        "ok": true,
+                        "version": crate::VERSION,
+                        "protocol": crate::wire::PROTOCOL,
+                        "os": std::env::consts::OS,
+                        "arch": std::env::consts::ARCH,
+                        "agents": crate::agents::installed(),
+                        "tools": {
+                            "rg": crate::agents::which("rg").is_some(),
+                            "git": crate::agents::which("git").is_some(),
+                        },
+                    }))
+                }
+            }
             (Method::Post, "/mcp") => {
                 if let Some(r) = self.unauthorized(&req, &base) {
                     r
@@ -403,7 +424,7 @@ impl Http {
 
     /// A 401 for a request without a valid access token.
     fn unauthorized(&self, req: &Request, base: &str) -> Option<Reply> {
-        if !self.auth {
+        if !self.auth && self.bearer_token.is_none() {
             return None;
         }
         let token = get_header(req, "Authorization").and_then(|h| {
@@ -411,6 +432,12 @@ impl Http {
             scheme.eq_ignore_ascii_case("bearer").then(|| token.trim().to_string())
         });
         let valid = token.is_some_and(|t| {
+            if self.bearer_token.as_deref().is_some_and(|expected| same(&t, expected)) {
+                return true;
+            }
+            if !self.auth {
+                return false;
+            }
             let mut st = self.state.lock().unwrap();
             st.expire();
             st.access.contains_key(&sha256_b64(&t))
@@ -677,7 +704,7 @@ impl Http {
 // ----------------------------------------------------------------- tunnel
 
 /// Start cloudflared; returns once the public origin is known.
-fn start_tunnel(tunnel: &Tunnel, port: u16) -> Result<Option<String>, String> {
+pub(crate) fn start_tunnel(tunnel: &Tunnel, port: u16) -> Result<Option<String>, String> {
     let local = format!("http://127.0.0.1:{port}");
     let mut cmd = Command::new(std::env::var("RA_CLOUDFLARED").unwrap_or_else(|_| "cloudflared".into()));
     cmd.arg("tunnel").arg("--no-autoupdate");
@@ -728,6 +755,32 @@ fn start_tunnel(tunnel: &Tunnel, port: u16) -> Result<Option<String>, String> {
 
 // ------------------------------------------------------------------- main
 
+/// Start the HTTP/OAuth/MCP server on an ephemeral loopback port in the background.
+pub(crate) fn spawn_http(opts: &Options, server: Arc<Server>) -> Result<u16, String> {
+    let place = format!("{}:{}", opts.cfg.machine, if opts.cfg.cwd.is_empty() { "~" } else { &opts.cfg.cwd });
+    let http = tiny_http::Server::http(("127.0.0.1", 0))
+        .map_err(|e| format!("cannot start internal HTTP server: {e}"))?;
+    let port = http.server_addr().to_ip().map(|a| a.port()).ok_or("no internal HTTP port")?;
+    if opts.reset {
+        let _ = std::fs::remove_file(State::path());
+    }
+    let app = Arc::new(Http {
+        server,
+        state: Mutex::new(State::load()),
+        auth: opts.auth,
+        passcode: opts.passcode.trim().to_lowercase(),
+        bearer_token: opts.bearer_token.clone(),
+        place,
+    });
+    std::thread::spawn(move || {
+        for req in http.incoming_requests() {
+            let app = app.clone();
+            std::thread::spawn(move || app.handle(req));
+        }
+    });
+    Ok(port)
+}
+
 pub fn run(opts: Options) -> Result<(), String> {
     let place = format!("{}:{}", opts.cfg.machine, if opts.cfg.cwd.is_empty() { "~" } else { &opts.cfg.cwd });
     let http = tiny_http::Server::http(("127.0.0.1", opts.port))
@@ -741,6 +794,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         state: Mutex::new(State::load()),
         auth: opts.auth,
         passcode: opts.passcode.trim().to_lowercase(),
+        bearer_token: opts.bearer_token,
         place: place.clone(),
     });
     let origin = start_tunnel(&opts.tunnel, port)?.unwrap_or_else(|| format!("http://127.0.0.1:{port}"));

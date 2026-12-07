@@ -3,6 +3,7 @@
 #
 #   ./install.sh                      build from this checkout (needs cargo)
 #   RA_RELEASE_URL=<url> ./install.sh download <url>/ra-<os>-<arch> instead
+#   ./install.sh host [args...]       install `ra` and immediately run `ra host [args...]`
 #
 # RA_BIN_DIR: where `ra` goes (default ~/.local/bin).
 # HERDR_APP_HOME: herdr-app's folder (default ~/.config/herdr-app).
@@ -34,8 +35,13 @@ fi
 echo "ra -> $bin/ra ($("$bin/ra" --version))"
 case ":$PATH:" in *":$bin:"*) ;; *) echo "note: $bin is not on PATH; add it so agents and herdr-app find ra" ;; esac
 
+if [ "$1" = "host" ]; then
+  shift
+  exec "$bin/ra" host "$@"
+fi
+
 if ! command -v hc >/dev/null 2>&1; then
-  echo "note: hc (herdr-core) is not installed; \`ra\` offers to install it on first run, or:"
+  echo "note: hc (herdr-core) is optional; use \`ra host\` / \`ra add\` without SSH, or install hc:"
   echo "  curl -fsSL https://releases.herdr.dev/core/install.sh | sh"
 fi
 

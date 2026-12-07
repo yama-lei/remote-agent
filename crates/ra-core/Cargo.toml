@@ -12,5 +12,6 @@ tar = { version = "0.4", default-features = false }
 flate2 = "1"
 similar = "2"
 tiny_http = "0.12"
+tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 getrandom = "0.2"
 sha2 = "0.10"

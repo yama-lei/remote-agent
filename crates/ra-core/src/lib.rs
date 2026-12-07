@@ -6,6 +6,8 @@
 pub mod agents;
 pub mod executor;
 pub mod hc;
+pub mod host;
+pub mod machines;
 pub mod mcp;
 pub mod project;
 pub mod remote;

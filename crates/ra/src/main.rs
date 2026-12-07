@@ -8,7 +8,7 @@ use std::process::{exit, Command};
 use std::time::{Duration, Instant};
 
 use ra_core::agents::{self, Session};
-use ra_core::{hc, mcp, project, remote, sh_join, sh_quote, sync, transport, wire, VERSION};
+use ra_core::{hc, host, machines, mcp, project, remote, serve, sh_join, sh_quote, sync, transport, wire, VERSION};
 use serde_json::{json, Value};
 
 const HELP: &str = "\
@@ -30,6 +30,10 @@ Options, before the machine:
 
 Commands:
     ra ls [--json]              recent projects
+    ra add [<name>] <uri>       save a machine (ra://, ssh://, hc://, ws://, wss://)
+    ra add <name> --via \"<cmd>\" save a custom stdio transport (docker, kubectl, wsl, ...)
+    ra hosts [--json]           list saved machines
+    ra rm-host <name>           remove a saved machine
     ra rm <machine> [dir]       forget a recent project (or all of a machine's)
     ra dirs <machine> [dir]     the folders inside dir, as JSON (used by pickers)
     ra init <machine> <dir>     only make the project's local folder; prints its path
@@ -37,7 +41,10 @@ Commands:
                                 (without arguments: the project of the current folder)
     ra check [-a agent] <machine> <dir>
                                 would the agent start without asking to trust the folder? (exit 0/1)
-    ra doctor                   check hc, the agents, and each machine's tools
+    ra doctor                   check ra, agents, saved hosts, and optional hc machines
+    ra host [<dir>]             expose this machine over WSS + HTTP MCP (no SSH needed)
+                                (--name, --tunnel quick|none|<name>, --hostname, --port,
+                                 --token, --no-auth, --oauth, --allow-machine, --worker, --reset)
     ra mcp --machine <m> --cwd <dir> --agent <a>
                                 the MCP server the agents talk to (stdio)
     ra node --stdio             speak the ra wire protocol over stdin/stdout
@@ -122,11 +129,28 @@ fn cmd_ls(as_json: bool) {
         return;
     }
     let has_hc = hc_path().is_some();
-    let (machines, error) = match has_hc.then(hc::machines) {
+    let saved = machines::load();
+    let (hc_list, error) = match has_hc.then(hc::machines) {
         Some(Ok(list)) => (list, None),
         Some(Err(e)) => (vec![], Some(e)),
         None => (vec![], None),
     };
+    let mut machine_json: Vec<Value> = saved.iter().map(|e| json!({
+        "name": e.name,
+        "kind": e.spec.kind(),
+        "state": "connected",
+        "why": e.spec.summary(),
+    })).collect();
+    for m in &hc_list {
+        if !saved.iter().any(|e| e.name == m.name) {
+            machine_json.push(json!({
+                "name": m.name,
+                "kind": "hc",
+                "state": m.state,
+                "why": m.why,
+            }));
+        }
+    }
     let recent: Vec<Value> = recent.iter().map(|r| {
         let mut v = r.to_json();
         v["shadow"] = json!(project::shadow_dir(&r.machine, &r.cwd));
@@ -135,8 +159,7 @@ fn cmd_ls(as_json: bool) {
     println!("{}", json!({
         "version": VERSION,
         "recent": recent,
-        "machines": machines.iter()
-            .map(|m| json!({ "name": m.name, "state": m.state, "why": m.why })).collect::<Vec<_>>(),
+        "machines": machine_json,
         "agents": agents::installed(),
         "resumable": agents::ALL.iter().filter(|a| agents::can_resume(a)).collect::<Vec<_>>(),
         "hc": has_hc,
@@ -212,6 +235,24 @@ fn cmd_doctor() -> ! {
     }
     if found.is_empty() {
         say(Some(false), "no agent is installed", "");
+    }
+    let saved = machines::load();
+    if !saved.is_empty() {
+        println!("Saved hosts");
+        let results: Vec<(Result<Value, String>, Duration)> = std::thread::scope(|s| {
+            let jobs: Vec<_> = saved.iter().map(|e| s.spawn(move || {
+                let t = Instant::now();
+                let res = transport::from_spec(&e.spec).and_then(|tr| tr.call("ping", json!({}), 10));
+                (res, t.elapsed())
+            })).collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or((Err("internal error".into()), Duration::ZERO))).collect()
+        });
+        for (e, (res, took)) in saved.iter().zip(results) {
+            match res {
+                Ok(_) => say(Some(true), &e.name, &format!("{} ({}) · {} ms", e.spec.kind(), e.spec.summary(), took.as_millis())),
+                Err(err) => say(Some(false), &e.name, &format!("{}: {}", e.spec.kind(), err.chars().take(120).collect::<String>())),
+            }
+        }
     }
     if hc_path().is_none() {
         exit(if bad > 0 { 1 } else { 0 });
@@ -335,7 +376,155 @@ fn cmd_serve(args: &[String]) {
     let passcode = std::env::var("RA_SERVE_PASSCODE").ok().filter(|p| !p.trim().is_empty())
         .unwrap_or_else(serve::new_passcode);
     let cfg = mcp::Config { machine, cwd, agent, share: Some(share) };
-    or_die(serve::run(serve::Options { cfg, port, tunnel, auth, passcode, reset }));
+    or_die(serve::run(serve::Options { cfg, port, tunnel, auth, passcode, reset, bearer_token: None }));
+}
+
+const HOST_USAGE: &str = "usage: ra host [<dir>] [--name <name>] [--tunnel quick|none|<name>] \
+[--hostname <host>] [--port <n>] [--token <token>] [--no-auth] [--oauth] [--allow-machine <m>]... \
+[--worker [-a agent]] [--reset]";
+
+fn cmd_host(args: &[String]) {
+    use ra_core::serve::Tunnel;
+    let (mut tunnel, mut hostname, mut port) = ("quick".to_string(), None, 8765u16);
+    let (mut name, mut token, mut no_auth, mut oauth, mut reset) = (host::default_name(), None, false, false, false);
+    let mut allow_machines = vec![];
+    let mut worker = false;
+    let mut agent = "claude".to_string();
+    let mut words = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let (key, inline) = match a.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        let mut value = || inline.clone().or_else(|| it.next().cloned()).unwrap_or_else(|| die(HOST_USAGE));
+        match key {
+            "-h" | "--help" => return println!("{HOST_USAGE}"),
+            "--name" => name = value(),
+            "--tunnel" => tunnel = value(),
+            "--hostname" => hostname = Some(value()),
+            "--port" => port = value().parse().unwrap_or_else(|_| die("--port takes a number")),
+            "--token" => token = Some(value()),
+            "--no-auth" => no_auth = true,
+            "--oauth" => oauth = true,
+            "--allow-machine" => allow_machines.push(value()),
+            "--worker" => worker = true,
+            "-a" | "--agent" => agent = value(),
+            "--reset" => reset = true,
+            o if o.starts_with('-') => die(format!("ra host: unknown option {o}\n{HOST_USAGE}")),
+            _ => words.push(a.clone()),
+        }
+    }
+    if words.len() > 1 {
+        die(HOST_USAGE);
+    }
+    let cwd = match words.first() {
+        Some(dir) => or_die(remote::resolve_dir("local", dir)),
+        None => String::new(),
+    };
+    let tunnel = match tunnel.as_str() {
+        "quick" => Tunnel::Quick,
+        "none" => Tunnel::None,
+        tname => Tunnel::Named {
+            name: tname.to_string(),
+            hostname: hostname.unwrap_or_else(|| die(format!(
+                "a named tunnel needs --hostname (cloudflared tunnel route dns {tname} <hostname>)"))),
+        },
+    };
+    let token = if no_auth {
+        eprintln!("ra host: --no-auth: anyone who has the URL can run commands here.");
+        None
+    } else {
+        Some(token
+            .or_else(|| std::env::var("RA_HOST_TOKEN").ok().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| serve::random_token(24)))
+    };
+    let passcode = std::env::var("RA_SERVE_PASSCODE").ok().filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(serve::new_passcode);
+    or_die(host::run(host::Options {
+        name, cwd, port, tunnel, token, oauth, passcode, allow_machines, worker, agent, reset,
+    }));
+}
+
+const ADD_USAGE: &str = "usage: ra add [<name>] <uri> [--no-check]\n       ra add <name> --via \"<command>\" [--no-check]";
+
+fn cmd_add(args: &[String]) {
+    let mut via: Option<String> = None;
+    let mut check = true;
+    let mut words: Vec<String> = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let (key, inline) = match a.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        let mut value = || inline.clone().or_else(|| it.next().cloned()).unwrap_or_else(|| die(ADD_USAGE));
+        match key {
+            "-h" | "--help" => return println!("{ADD_USAGE}"),
+            "--via" => via = Some(value()),
+            "--no-check" => check = false,
+            o if o.starts_with('-') => die(format!("ra add: unknown option {o}\n{ADD_USAGE}")),
+            _ => words.push(a.clone()),
+        }
+    }
+    let (name, spec) = if let Some(cmd_str) = via {
+        if words.len() != 1 {
+            die(ADD_USAGE);
+        }
+        let command = machines::split_cmd(&cmd_str);
+        if command.is_empty() {
+            die("--via command is empty");
+        }
+        (words[0].clone(), machines::Spec::Via { command })
+    } else {
+        match words.as_slice() {
+            [uri] => {
+                let (suggested, spec) = or_die(machines::parse_uri(uri));
+                let name = suggested.unwrap_or_else(|| die("could not infer a machine name; pass: ra add <name> <uri>"));
+                (name, spec)
+            }
+            [name, uri] => {
+                let (_, spec) = or_die(machines::parse_uri(uri));
+                (name.clone(), spec)
+            }
+            _ => die(ADD_USAGE),
+        }
+    };
+    if name == "local" || name == "-" || name.is_empty() {
+        die(format!("invalid machine name {name:?}"));
+    }
+    if check && !matches!(spec, machines::Spec::Hc { .. }) {
+        let tr = or_die(transport::from_spec(&spec));
+        or_die(tr.call("ping", json!({}), 10).map(|_| ()));
+    }
+    or_die(machines::upsert(machines::Entry { name: name.clone(), spec: spec.clone() }).map_err(|e| e.to_string()));
+    println!("added {name} ({}: {})", spec.kind(), spec.summary());
+}
+
+fn cmd_hosts(as_json: bool) {
+    let entries = machines::load();
+    if as_json {
+        let list: Vec<Value> = entries.iter().map(|e| json!({
+            "name": e.name,
+            "kind": e.spec.kind(),
+            "target": e.spec.summary(),
+        })).collect();
+        return println!("{}", Value::Array(list));
+    }
+    for e in entries {
+        println!("{}\t{}\t{}", e.name, e.spec.kind(), e.spec.summary());
+    }
+}
+
+fn cmd_rm_host(args: &[String]) {
+    if args.len() != 1 {
+        die("usage: ra rm-host <name>");
+    }
+    let removed = or_die(machines::remove(&args[0]).map_err(|e| e.to_string()));
+    if !removed {
+        die(format!("no saved host {:?}; see `ra hosts`", args[0]));
+    }
+    println!("removed host {}", args[0]);
 }
 
 /// The project whose local folder holds `dir`, from its marker.
@@ -344,18 +533,19 @@ fn project_of(dir: &Path) -> Option<project::Marker> {
 }
 
 fn ensure_hc_for(machine: &str) {
-    if !transport::is_local(machine) {
+    if transport::needs_hc(machine) {
         ensure_hc();
     }
 }
 
 fn check_machine(machine: &str) {
-    if transport::is_local(machine) {
+    if !transport::needs_hc(machine) {
         return;
     }
     ensure_hc();
+    let hc_name = machine.strip_prefix("hc://").unwrap_or(machine);
     let found = or_die(hc::machines());
-    match found.iter().find(|m| m.name == machine) {
+    match found.iter().find(|m| m.name == hc_name) {
         None => {
             let names: Vec<&str> = found.iter().map(|m| m.name.as_str()).collect();
             die(format!("no machine {machine:?}; hc knows: {}",
@@ -415,6 +605,12 @@ fn main() {
     if argv.first().map(String::as_str) == Some("serve") {
         return cmd_serve(&argv[1..]);
     }
+    if argv.first().map(String::as_str) == Some("host") {
+        return cmd_host(&argv[1..]);
+    }
+    if argv.first().map(String::as_str) == Some("add") {
+        return cmd_add(&argv[1..]);
+    }
     let extra = match argv.iter().position(|a| a == "--") {
         Some(i) => {
             let extra = argv.split_off(i + 1);
@@ -452,6 +648,8 @@ fn main() {
 
     match args.first().map(String::as_str) {
         Some("ls") => return cmd_ls(as_json),
+        Some("hosts") => return cmd_hosts(as_json),
+        Some("rm-host") => return cmd_rm_host(&args[1..]),
         Some("rm") => return cmd_rm(&args[1..]),
         Some("doctor") => cmd_doctor(),
         Some("dirs") => {
@@ -537,14 +735,18 @@ fn main() {
         }
     };
     check_machine(&machine);
-    // `ra <machine>`: browse, or home when there is no terminal to browse in.
+    let default_dir = machines::get(&machine).and_then(|e| match e.spec {
+        machines::Spec::Host { cwd, .. } => cwd,
+        _ => None,
+    }).unwrap_or_else(|| "~".to_string());
+    // `ra <machine>`: browse, or its default dir / home when there is no terminal.
     let (machine, dir, picked) = match dir {
         Some(dir) => (machine, dir, picked),
         None if terminal() => {
             let p = pick(Some(&machine));
             (p.machine.clone(), p.cwd.clone(), Some(p))
         }
-        None => (machine, "~".to_string(), None),
+        None => (machine, default_dir, None),
     };
     let cwd = or_die(remote::resolve_dir(&machine, &dir));
     let agent = agent.or_else(|| picked.as_ref().map(|p| p.agent.clone()))

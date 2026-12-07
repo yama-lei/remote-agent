@@ -2,6 +2,7 @@
 #
 #   .\install.ps1                              build from this checkout (needs cargo)
 #   $env:RA_RELEASE_URL = "<url>"; .\install.ps1   download <url>/ra-windows-x86_64.exe instead
+#   .\install.ps1 host [args...]               install `ra` and immediately run `ra host [args...]`
 #
 # RA_BIN_DIR: where ra.exe goes (default %USERPROFILE%\.local\bin).
 # HERDR_APP_HOME: herdr-app's folder (default %USERPROFILE%\.config\herdr-app).
@@ -31,8 +32,13 @@ Write-Host "ra -> $ra ($(& $ra --version))"
 if (-not (($env:PATH -split ";") -contains $bin)) {
     Write-Host "note: $bin is not on PATH; add it so agents and herdr-app find ra"
 }
+if ($args.Length -gt 0 -and $args[0] -eq "host") {
+    $rest = if ($args.Length -gt 1) { $args[1..($args.Length - 1)] } else { @() }
+    & $ra host @rest
+    exit $LASTEXITCODE
+}
 if (-not (Get-Command hc -ErrorAction SilentlyContinue)) {
-    Write-Host "note: hc (herdr-core) is not installed; ra offers to install it on first run, or:"
+    Write-Host "note: hc (herdr-core) is optional; use ``ra host`` / ``ra add`` without SSH, or install hc:"
     Write-Host '  powershell -c "irm https://releases.herdr.dev/core/install.ps1 | iex"'
 }
 

@@ -1,21 +1,25 @@
-//! Pluggable transports connecting `ra` to a `LocalExecutor` (in-process,
-//! over stdio pipes, or via `hc` for legacy herdr-core machines).
-//!
-//! Phase 1 will add `WsTransport` (`ra://`), `SshTransport` (`ssh://`), and
-//! `ViaTransport` (`--via`) on top of `StdioTransport` without changing any
-//! callers in `mcp`, `remote`, or `sync`.
+//! Pluggable transports connecting `ra` to a `LocalExecutor`:
+//! - `LocalTransport`  in-process (`local`)
+//! - `WsTransport`     WebSocket (`ra://`, `ws://`, `wss://`, `http://`, `https://`)
+//! - `StdioTransport`  multiplexed NDJSON over any child stdio (`ssh://`, `--via`, `ra node --stdio`)
+//! - `HcTransport`     optional compatibility layer for `hc` machines (`hc://` or legacy names)
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::TcpStream;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tungstenite::client::IntoClientRequest;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
 
 use crate::executor::LocalExecutor;
 use crate::hc::{self, Machine};
+use crate::machines::{self, Spec};
 use crate::remote::shell_path;
 use crate::sync::{parse_listing, INSTRUCTION_FILES, SYNC_SCRIPT};
 use crate::{agents, sh_join, sh_quote, sv};
@@ -24,6 +28,7 @@ const HC_TIMEOUT: u64 = 660;
 const MAX_ARG: usize = 100_000;
 const MAX_IMAGE_B64: usize = 5_000_000;
 const MAX_SYNC_ARCHIVE_B64: usize = 30_000_000;
+const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 
 /// Bidirectional RPC channel to an executor on a target machine.
 pub trait Transport: Send + Sync {
@@ -73,13 +78,33 @@ impl StdioTransport {
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("cannot start {kind} transport `{program}`: {e}"))?;
         let stdin = child.stdin.take().ok_or("transport stdin unavailable")?;
         let stdout = child.stdout.take().ok_or("transport stdout unavailable")?;
+        let stderr = child.stderr.take().ok_or("transport stderr unavailable")?;
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let err_buf = stderr_tail.clone();
+        std::thread::spawn(move || {
+            let mut r = stderr;
+            let mut buf = [0u8; 2048];
+            while let Ok(n) = r.read(&mut buf) {
+                if n == 0 { break; }
+                let s = String::from_utf8_lossy(&buf[..n]);
+                let mut g = err_buf.lock().unwrap();
+                g.push_str(&s);
+                if g.len() > 4096 {
+                    let cut = g.len() - 4096;
+                    let start = g.ceil_char_boundary(cut);
+                    g.drain(..start);
+                }
+            }
+        });
+
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let reader_pending = pending.clone();
+        let reader_err = stderr_tail;
 
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
@@ -103,9 +128,17 @@ impl StdioTransport {
                     let _ = tx.send(outcome);
                 }
             }
+            // Brief pause so stderr reader drains exit diagnostics if any.
+            std::thread::sleep(Duration::from_millis(20));
+            let err_note = reader_err.lock().unwrap().trim().to_string();
+            let reason = if err_note.is_empty() {
+                "transport closed".to_string()
+            } else {
+                format!("transport closed: {err_note}")
+            };
             let mut map = reader_pending.lock().unwrap();
             for (_, tx) in map.drain() {
-                let _ = tx.send(Err("transport closed".into()));
+                let _ = tx.send(Err(reason.clone()));
             }
         });
 
@@ -161,6 +194,233 @@ impl Transport for StdioTransport {
     fn kind(&self) -> &'static str {
         self.kind
     }
+}
+
+// --------------------------------------------------------------- WsTransport
+
+struct WsCall {
+    id: u64,
+    frame: String,
+    reply: mpsc::Sender<Result<Value, String>>,
+}
+
+fn set_ws_timeout(stream: &mut MaybeTlsStream<TcpStream>, dur: Option<Duration>) {
+    match stream {
+        MaybeTlsStream::Plain(tcp) => {
+            let _ = tcp.set_read_timeout(dur);
+            let _ = tcp.set_nodelay(true);
+        }
+        MaybeTlsStream::Rustls(tls) => {
+            let _ = tls.get_ref().set_read_timeout(dur);
+            let _ = tls.get_ref().set_nodelay(true);
+        }
+        _ => {}
+    }
+}
+
+fn dial_ws(url: &str, token: Option<&str>) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
+    let mut req = url.into_client_request()
+        .map_err(|e| format!("invalid websocket URL {url:?}: {e}"))?;
+    if let Some(tok) = token.filter(|t| !t.is_empty()) {
+        let val = format!("Bearer {tok}").parse()
+            .map_err(|e| format!("invalid auth token header: {e}"))?;
+        req.headers_mut().insert("Authorization", val);
+    }
+    let (mut ws, _resp) = tungstenite::connect(req).map_err(|e| match e {
+        tungstenite::Error::Http(resp) if resp.status().as_u16() == 401 => {
+            format!("unauthorized connecting to {url} (check token)")
+        }
+        tungstenite::Error::Http(resp) => {
+            format!("host {url} rejected websocket upgrade: HTTP {}", resp.status())
+        }
+        other => format!("cannot connect to {url}: {other}"),
+    })?;
+    set_ws_timeout(ws.get_mut(), Some(Duration::from_millis(5)));
+    Ok(ws)
+}
+
+/// Persistent multiplexed WebSocket client talking `wire.rs` to `ra host /ws`.
+/// Transparently reconnects if the underlying socket drops between calls.
+pub struct WsTransport {
+    next_id: AtomicU64,
+    tx: mpsc::Sender<WsCall>,
+}
+
+impl WsTransport {
+    pub fn connect(url: &str, token: Option<&str>) -> Result<Self, String> {
+        let initial = dial_ws(url, token)?;
+        let (tx, rx) = mpsc::channel::<WsCall>();
+        let url_owned = url.to_string();
+        let tok_owned = token.map(str::to_string);
+
+        std::thread::spawn(move || {
+            let mut ws_opt = Some(initial);
+            let mut pending: HashMap<u64, mpsc::Sender<Result<Value, String>>> = HashMap::new();
+            let mut last_ping = Instant::now();
+
+            let fail_all = |map: &mut HashMap<u64, mpsc::Sender<Result<Value, String>>>, msg: &str| {
+                for (_, reply) in map.drain() {
+                    let _ = reply.send(Err(msg.to_string()));
+                }
+            };
+
+            loop {
+                // If disconnected, block waiting for the next request before reconnecting.
+                if ws_opt.is_none() {
+                    let Ok(first) = rx.recv() else { break };
+                    match dial_ws(&url_owned, tok_owned.as_deref()) {
+                        Ok(mut ws) => {
+                            last_ping = Instant::now();
+                            if ws.send(Message::Text(first.frame)).is_err() {
+                                let _ = first.reply.send(Err("websocket send failed after reconnect".into()));
+                                continue;
+                            }
+                            pending.insert(first.id, first.reply);
+                            ws_opt = Some(ws);
+                        }
+                        Err(e) => {
+                            let _ = first.reply.send(Err(e));
+                            continue;
+                        }
+                    }
+                }
+
+                // Drain outbound requests.
+                loop {
+                    match rx.try_recv() {
+                        Ok(call) => {
+                            if let Some(ws) = ws_opt.as_mut() {
+                                if ws.send(Message::Text(call.frame)).is_err() {
+                                    let _ = call.reply.send(Err("websocket send failed".into()));
+                                    fail_all(&mut pending, "websocket connection lost");
+                                    ws_opt = None;
+                                    break;
+                                }
+                                pending.insert(call.id, call.reply);
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            if let Some(mut ws) = ws_opt.take() {
+                                let _ = ws.close(None);
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                let Some(ws) = ws_opt.as_mut() else { continue };
+
+                if last_ping.elapsed() >= WS_PING_INTERVAL {
+                    last_ping = Instant::now();
+                    if ws.send(Message::Ping(Vec::new())).is_err() {
+                        fail_all(&mut pending, "websocket connection lost");
+                        ws_opt = None;
+                        continue;
+                    }
+                }
+
+                match ws.read() {
+                    Ok(Message::Text(txt)) => {
+                        let Ok(msg) = serde_json::from_str::<Value>(txt.trim()) else { continue };
+                        if msg.get("type").and_then(Value::as_str) != Some("res") {
+                            continue;
+                        }
+                        let Some(id) = msg.get("id").and_then(Value::as_u64) else { continue };
+                        let outcome = if msg.get("ok").and_then(Value::as_bool) == Some(true) {
+                            Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                        } else {
+                            Err(msg.get("error").and_then(Value::as_str).unwrap_or("remote error").to_string())
+                        };
+                        if let Some(reply) = pending.remove(&id) {
+                            let _ = reply.send(outcome);
+                        }
+                    }
+                    Ok(Message::Ping(p)) => {
+                        let _ = ws.send(Message::Pong(p));
+                    }
+                    Ok(Message::Close(_)) => {
+                        fail_all(&mut pending, "websocket closed by host");
+                        ws_opt = None;
+                    }
+                    Ok(_) => {}
+                    Err(tungstenite::Error::Io(e))
+                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                    Err(e) => {
+                        fail_all(&mut pending, &format!("websocket error: {e}"));
+                        ws_opt = None;
+                    }
+                }
+            }
+        });
+
+        Ok(Self { next_id: AtomicU64::new(1), tx })
+    }
+}
+
+impl Transport for WsTransport {
+    fn call(&self, method: &str, params: Value, timeout_secs: u64) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = crate::wire::encode_req(id, method, params).to_string();
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(WsCall { id, frame, reply: tx })
+            .map_err(|_| "websocket transport stopped".to_string())?;
+        rx.recv_timeout(Duration::from_secs(timeout_secs.max(1)))
+            .map_err(|_| format!("websocket request timed out after {}s", timeout_secs.max(1)))?
+    }
+
+    fn kind(&self) -> &'static str {
+        "host"
+    }
+}
+
+// -------------------------------------------------------------- SshTransport
+
+fn has_mux_flag(args: &[String]) -> bool {
+    for a in args {
+        if a == "--" { break; }
+        if a == "-M" || a == "-S" || a.starts_with("-S") { return true; }
+        let lower = a.to_ascii_lowercase();
+        if lower.contains("controlmaster") || lower.contains("controlpath") { return true; }
+    }
+    false
+}
+
+/// Spawn `ssh -T <target> ... ra node --stdio` over `StdioTransport`.
+pub fn spawn_ssh(target: &str, port: Option<u16>, ra_bin: Option<&str>) -> Result<StdioTransport, String> {
+    let base = match std::env::var("RA_SSH").ok().filter(|s| !s.trim().is_empty()) {
+        Some(custom) => machines::split_cmd(&custom),
+        None => vec!["ssh".into()],
+    };
+    let (prog, extra) = base.split_first().ok_or("RA_SSH is empty")?;
+    let mut args: Vec<String> = extra.to_vec();
+    let is_ssh = prog.rsplit(['/', '\\']).next()
+        .is_some_and(|b| b.eq_ignore_ascii_case("ssh") || b.eq_ignore_ascii_case("ssh.exe"));
+    if is_ssh {
+        #[cfg(unix)]
+        if !has_mux_flag(&args) {
+            let sock = std::env::temp_dir().join("ra-ssh-%C");
+            args.extend(sv![
+                "-o", "ControlMaster=auto",
+                "-o", format!("ControlPath={}", sock.display()),
+                "-o", "ControlPersist=10m",
+            ]);
+        }
+        args.extend(sv!["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-T"]);
+    }
+    if let Some(p) = port {
+        args.extend(sv!["-p", p]);
+    }
+    args.push(target.to_string());
+    let bin = ra_bin.unwrap_or("ra");
+    args.push(format!("PATH=\"$PATH:$HOME/.local/bin:$HOME/.cargo/bin\" exec {} node --stdio", sh_quote(bin)));
+    StdioTransport::spawn("ssh", prog, &args)
+}
+
+/// Spawn a custom `--via` stdio transport.
+pub fn spawn_via(command: &[String]) -> Result<StdioTransport, String> {
+    let (prog, rest) = command.split_first().ok_or("--via command is empty")?;
+    StdioTransport::spawn("via", prog, rest)
 }
 
 // --------------------------------------------------------------- HcTransport
@@ -564,8 +824,17 @@ impl Transport for HcTransport {
 
 // -------------------------------------------------------------------- Router
 
-/// Routes machine names (`"local"`, `"hc://<m>"`, or an `hc` machine name) to
-/// a cached `Transport`.
+pub fn from_spec(spec: &Spec) -> Result<Arc<dyn Transport>, String> {
+    match spec {
+        Spec::Host { url, token, .. } => Ok(Arc::new(WsTransport::connect(url, token.as_deref())?)),
+        Spec::Ssh { target, port, ra_bin } => Ok(Arc::new(spawn_ssh(target, *port, ra_bin.as_deref())?)),
+        Spec::Hc { machine } => Ok(Arc::new(HcTransport::new(machine))),
+        Spec::Via { command } => Ok(Arc::new(spawn_via(command)?)),
+    }
+}
+
+/// Routes machine names (`"local"`, URIs, saved `machines.json` entries, or
+/// legacy `hc` machine names) to a cached `Transport`.
 pub struct Router {
     local: Arc<LocalTransport>,
     remotes: Mutex<HashMap<String, Arc<dyn Transport>>>,
@@ -592,24 +861,28 @@ impl Router {
         }
     }
 
-    /// Register a custom transport under a machine name (used by tests and future
-    /// `ra://` / `ssh://` / `--via` transports).
+    /// Register a custom transport under a machine name.
     pub fn register(&self, name: impl Into<String>, transport: Arc<dyn Transport>) {
         self.remotes.lock().unwrap().insert(name.into(), transport);
     }
 
     pub fn transport(&self, machine: &str) -> Result<Arc<dyn Transport>, String> {
-        if machine == "local" || machine.is_empty() {
+        if is_local(machine) {
             return Ok(self.local.clone());
         }
-        let mut map = self.remotes.lock().unwrap();
-        if let Some(existing) = map.get(machine) {
-            return Ok(existing.clone());
+        if let Some(existing) = self.remotes.lock().unwrap().get(machine).cloned() {
+            return Ok(existing);
         }
-        let hc_name = machine.strip_prefix("hc://").unwrap_or(machine);
-        let t: Arc<dyn Transport> = Arc::new(HcTransport::new(hc_name));
-        map.insert(machine.to_string(), t.clone());
-        Ok(t)
+        let created: Arc<dyn Transport> = if machines::is_uri(machine) {
+            let (_, spec) = machines::parse_uri(machine)?;
+            from_spec(&spec)?
+        } else if let Some(entry) = machines::get(machine) {
+            from_spec(&entry.spec)?
+        } else {
+            Arc::new(HcTransport::new(machine))
+        };
+        let mut map = self.remotes.lock().unwrap();
+        Ok(map.entry(machine.to_string()).or_insert(created).clone())
     }
 
     pub fn call(&self, machine: &str, method: &str, params: Value, timeout_secs: u64) -> Result<Value, String> {
@@ -622,18 +895,41 @@ pub fn has_hc() -> bool {
     agents::which(&hc::bin()).is_some()
 }
 
-/// Whether a machine name refers to this computer (needs no `hc`).
+/// Whether a machine name refers to this computer (needs no remote transport).
 pub fn is_local(machine: &str) -> bool {
     machine == "local" || machine.is_empty()
 }
 
-/// List known remote machines. Returns an empty list (without failing) when `hc`
-/// is not installed.
-pub fn machines() -> Result<Vec<Machine>, String> {
-    if !has_hc() {
-        return Ok(vec![]);
+/// Whether reaching `machine` requires `hc`.
+pub fn needs_hc(machine: &str) -> bool {
+    if is_local(machine) {
+        return false;
     }
-    hc::machines()
+    if machines::is_uri(machine) {
+        return machine.starts_with("hc://");
+    }
+    if let Some(entry) = machines::get(machine) {
+        return matches!(entry.spec, Spec::Hc { .. });
+    }
+    true
+}
+
+/// Unified list of known machines (`machines.json` + optional `hc::machines()`).
+pub fn machines() -> Result<Vec<Machine>, String> {
+    let saved = machines::load();
+    let mut out: Vec<Machine> = saved.iter().map(|e| Machine {
+        name: e.name.clone(),
+        state: "connected".into(),
+        why: e.spec.summary(),
+    }).collect();
+    if has_hc() {
+        for m in hc::machines()? {
+            if !out.iter().any(|existing| existing.name == m.name) {
+                out.push(m);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Convenience helper for one-shot calls (`remote::resolve_dir`, `sync::prepare`, etc.).
@@ -641,6 +937,12 @@ pub fn one_shot(machine: &str) -> Result<Arc<dyn Transport>, String> {
     if is_local(machine) {
         return Ok(Arc::new(LocalTransport::new(Arc::new(LocalExecutor::new()))));
     }
-    let hc_name = machine.strip_prefix("hc://").unwrap_or(machine);
-    Ok(Arc::new(HcTransport::new(hc_name)))
+    if machines::is_uri(machine) {
+        let (_, spec) = machines::parse_uri(machine)?;
+        return from_spec(&spec);
+    }
+    if let Some(entry) = machines::get(machine) {
+        return from_spec(&entry.spec);
+    }
+    Ok(Arc::new(HcTransport::new(machine)))
 }
