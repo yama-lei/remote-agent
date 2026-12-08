@@ -13,6 +13,8 @@ flate2 = "1"
 similar = "2"
 tiny_http = "0.12"
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+# tungstenite enables rustls without a crypto provider; pick ring so wss:// works.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 portable-pty = "0.8"
 getrandom = "0.2"
 sha2 = "0.10"

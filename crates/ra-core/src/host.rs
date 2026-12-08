@@ -220,7 +220,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         reset: opts.reset,
         bearer_token: opts.token.clone(),
     };
-    let internal_port = serve::spawn_http(&serve_opts, server, Some(brain.clone()))?;
+    let internal_port = serve::spawn_http(&serve_opts, &opts.name, server, Some(brain.clone()))?;
 
     let listener = TcpListener::bind(("127.0.0.1", opts.port))
         .map_err(|e| format!("cannot listen on 127.0.0.1:{}: {e}", opts.port))?;

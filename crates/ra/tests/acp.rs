@@ -36,6 +36,11 @@ fn free_port() -> u16 {
 }
 
 fn http_req(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> (u16, String) {
+    let (status, _, body) = http_full(port, method, path, token, body);
+    (status, body)
+}
+
+fn http_full(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> (u16, String, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect to ra host");
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
@@ -55,7 +60,7 @@ fn http_req(port: u16, method: &str, path: &str, token: Option<&str>, body: &str
         .and_then(|l| l.split(' ').nth(1))
         .and_then(|c| c.parse().ok())
         .unwrap_or(0);
-    (status, resp_body.to_string())
+    (status, head.to_string(), resp_body.to_string())
 }
 
 /// Real minimal ACP agent speaking JSON-RPC 2.0 over stdio:
@@ -317,9 +322,13 @@ fn forward_and_remote_brain_acp_and_admin_web_ui() {
     });
     let _srv = Proc(srv_child);
 
-    let (st, html) = http_req(port, "GET", "/admin", None, "");
+    let (st, head, html) = http_full(port, "GET", "/admin", None, "");
     t.check("GET /admin serves built-in Admin Console HTML",
-            st == 200 && html.contains("ra host — Admin Console") && html.contains("/admin/api"), st);
+            st == 200 && html.contains("<title>ra host · Admin</title>") && html.contains("/admin/api"), st);
+    // The console is inline script + same-origin fetch: its CSP must allow both, or sign-in silently does nothing.
+    let csp = head.lines().find(|l| l.to_ascii_lowercase().starts_with("content-security-policy:")).unwrap_or("");
+    t.check("GET /admin CSP allows inline script and same-origin fetch",
+            csp.contains("script-src 'unsafe-inline'") && csp.contains("connect-src 'self'"), csp);
 
     let (_, body) = http_req(port, "POST", "/admin/api/users", Some(ADMIN_TOK),
         &json!({ "id": "carol", "role": "member" }).to_string());

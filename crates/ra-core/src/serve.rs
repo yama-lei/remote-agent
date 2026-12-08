@@ -300,7 +300,7 @@ fn html_reply(status: u16, body: &str) -> Reply {
         .with_header(header("Content-Type", "text/html; charset=utf-8"))
         .with_header(header("Cache-Control", "no-store"))
         .with_header(header("X-Frame-Options", "DENY"))
-        .with_header(header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action *"))
+        .with_header(header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action *"))
 }
 
 fn empty(status: u16) -> Reply {
@@ -517,6 +517,11 @@ impl Http {
                 json_reply(200, &json!({
                     "ok": true,
                     "version": crate::VERSION,
+                    "place": self.place,
+                    "public_url": base,
+                    "me": { "id": user.id, "role": user.role.as_str() },
+                    "all_agents": crate::agents::ALL,
+                    "brain": self.brain.is_some(),
                     "users": tenant::load_users().len(),
                     "accounts": tenant::load_accounts().len(),
                     "active_sessions": sessions.iter().filter(|s| s["state"] == "running").count(),
@@ -944,8 +949,9 @@ pub(crate) fn start_tunnel(tunnel: &Tunnel, port: u16) -> Result<Option<String>,
 // ------------------------------------------------------------------- main
 
 /// Start the HTTP/OAuth/MCP/Admin server on an ephemeral loopback port in the background.
-pub(crate) fn spawn_http(opts: &Options, server: Arc<Server>, brain: Option<Arc<BrainManager>>) -> Result<u16, String> {
-    let place = format!("{}:{}", opts.cfg.machine, if opts.cfg.cwd.is_empty() { "~" } else { &opts.cfg.cwd });
+/// `name` is the host's public name (`ra host --name`), shown instead of the executor's `local`.
+pub(crate) fn spawn_http(opts: &Options, name: &str, server: Arc<Server>, brain: Option<Arc<BrainManager>>) -> Result<u16, String> {
+    let place = format!("{}:{}", name, if opts.cfg.cwd.is_empty() { "~" } else { &opts.cfg.cwd });
     let http = tiny_http::Server::http(("127.0.0.1", 0))
         .map_err(|e| format!("cannot start internal HTTP server: {e}"))?;
     let port = http.server_addr().to_ip().map(|a| a.port()).ok_or("no internal HTTP port")?;
